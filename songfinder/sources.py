@@ -13,11 +13,13 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from . import budget
 import unicodedata
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
+from .cache import MetadataCache
 from .net import fetch, fetch_json
 
 
@@ -288,6 +290,8 @@ class Deezer:
             url = "https://api.deezer.com/search/track?" + urllib.parse.urlencode(
                 {"q": q, "limit": 100, "index": index})
             data = fetch_json(url)
+            if data.get("error"):
+                raise NoAudio("Deezer catalogue search unavailable")
             rows = data.get("data") or []
             for r in rows:
                 if r.get("preview") and title_matches(title, r.get("title", "")):
@@ -302,6 +306,16 @@ class Deezer:
         return out[:limit]
 
     def resolve(self, c: Candidate) -> str:
+        # Signed preview URLs can expire before the catalogue metadata does.
+        preview = urllib.parse.urlsplit(c.audio_url or '')
+        signature = urllib.parse.parse_qs(preview.query).get('hdnea', [''])[0]
+        expires = re.search(r'(?:^|~)exp=(\d+)(?:~|$)', signature)
+        if expires and int(expires[1]) <= time.time() + 30:
+            track = urllib.parse.urlsplit(c.url)
+            ident = re.search(r'/track/(\d+)/?$', track.path)
+            if ident and (track.hostname or '').split('.')[-2:] == ['deezer', 'com']:
+                data = fetch_json(f'https://api.deezer.com/track/{ident[1]}')
+                c.audio_url = data.get('preview')
         if not c.audio_url:
             raise NoAudio("no preview")
         return c.audio_url
@@ -311,7 +325,10 @@ class Deezer:
         if not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", isrc or ""):
             return None
         r = fetch_json(f"https://api.deezer.com/track/isrc:{isrc}")
-        if not r or r.get("error") or not r.get("link"):
+        error = r.get("error") if r else None
+        if error and error.get("code") != 800:
+            raise NoAudio("Deezer ISRC lookup unavailable")
+        if not r or error or not r.get("link"):
             return None
         return Candidate(self.name, r["link"], r.get("title", ""), (r.get("artist") or {}).get("name", ""),
                          (r.get("album") or {}).get("title", ""), r.get("duration"),
@@ -375,6 +392,43 @@ SOURCES = {
     "file": Direct(),
 }
 DEFAULT_SOURCES = ["bandcamp", "archive", "youtube", "soundcloud", "deezer", "itunes"]
+METADATA_SOURCES = {"bandcamp", "archive", "deezer", "itunes"}
+
+
+def _cached_candidates(cache, key, fetch_candidates):
+    rows = cache.get(key)
+    if rows is not None:
+        try:
+            return [Candidate(**row) for row in rows]
+        except TypeError:
+            pass
+    candidates = fetch_candidates()
+    cache.put(key, [asdict(candidate) for candidate in candidates])
+    return candidates
+
+
+def search_catalogue(source, title, artist, cache: MetadataCache | None = None):
+    connector = SOURCES[source]
+    if cache is None or source not in METADATA_SOURCES:
+        return connector.search(title, artist)
+    key = ('search-v1', source, title, artist or '')
+    return _cached_candidates(cache, key, lambda: connector.search(title, artist))
+
+
+def lookup_deezer_isrc(isrc, wanted, cache: MetadataCache):
+    isrc = (isrc or '').upper()
+    if not isrc:
+        return None
+
+    def fetch_candidates():
+        candidate = SOURCES["deezer"].by_isrc(isrc)
+        return [candidate] if candidate else []
+
+    candidates = _cached_candidates(cache, ('isrc-v1', isrc), fetch_candidates)
+    if not candidates:
+        return None
+    candidates[0].wanted = wanted
+    return candidates[0]
 
 _URL = re.compile(r"""https?://[^\s"'<>)\]]+""")
 _AUDIO_FILE = re.compile(r"\.(mp3|m4a|flac|ogg|opus|wav|aac)$", re.I)

@@ -35,7 +35,6 @@ def limit(seconds):
     parent = _deadline.get()
     token = _deadline.set(min(end, parent) if parent is not None else end)
     try:
-        check()
         yield
     finally:
         _deadline.reset(token)

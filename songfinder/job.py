@@ -18,7 +18,10 @@ def wait_for_recognition_slot(service, deadline):
 
 
 def main(jid):
-    job=store.get(jid);deadline=time.monotonic()+320
+    job=store.get(jid)
+    mode=job.get('mode') or 'deep'
+    limit_s=45 if mode=='fast' else 320
+    deadline=time.monotonic()+limit_s
     gate = lambda service: wait_for_recognition_slot(service, deadline)
     recognise.REQUEST_GATE=gate;recognise.REQUEST_BLOCK=store.block
     def event(e):
@@ -27,12 +30,16 @@ def main(jid):
             if pattern.search(line):store.event(jid,text);break
     def result(report):
         store.update(jid,result=json.dumps(_summarise(report)),report=json.dumps(report))
-    opts=Options(cache_dir=str(store.ROOT/'cache'),sources=tuple(os.environ.get('SONGFINDER_SOURCES','bandcamp,archive,deezer,itunes').split(',')))
+    raw_sources=os.environ.get('SONGFINDER_SOURCES','bandcamp,archive,deezer,itunes')
+    sources=tuple(s.strip() for s in raw_sources.split(',') if s.strip())
+    opts=Options(cache_dir=str(store.ROOT/'cache'),sources=sources,mode=mode,
+                 shazam_calls=2 if mode=='fast' else 8,audd_calls=1 if mode=='fast' else 2,
+                 seconds=limit_s,index=False)
     try:
         identify_clip(store.ROOT/'audio'/f"{job['audio_id']}.m4a",title=job['hint'] or None,artist=job['artist'] or None,options=opts,on_event=event,on_result=result)
     except TimeoutError:
         current=json.loads(store.get(jid)['result'])
-        if current.get('verdict') not in ('exact','probable','tune'):
+        if current.get('verdict') not in ('exact','probable','tune','unconfirmed'):
             current={'verdict':'timeout','message':'We reached the search time limit. Add a title or performer and try again.'}
         store.update(jid,result=json.dumps(current),error='Search time limit reached')
 

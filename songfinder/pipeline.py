@@ -16,7 +16,7 @@ from .cache import FeatureCache
 from .features import FPS, features
 from .matcher import Evaluation, Query
 from .net import Blocked, wait_for_slot
-from .sources import SOURCES, Candidate, NoAudio, tokens
+from .sources import SOURCES, Candidate, NoAudio, search_catalogue, tokens
 
 MAX_REFERENCE_SECONDS = 900          # ignore anything past 15 minutes of a reference
 _per_source = {name: threading.Semaphore(2) for name in SOURCES}
@@ -98,14 +98,14 @@ def evaluate_candidate(query: Query, c: Candidate, cache: FeatureCache, quick: b
 
 
 def gather(title: str, artist: str | None, sources: list[str],
-           log: Callable[[str], None], on_issue=None) -> list[Candidate]:
+           log: Callable[[str], None], on_issue=None, metadata_cache=None) -> list[Candidate]:
     """Search all sources at once; interleave full-audio sources, previews last."""
     found: dict[str, list[Candidate]] = {}
 
     def run(name: str):
         try:
             budget.check()
-            return name, SOURCES[name].search(title, artist), ""
+            return name, search_catalogue(name, title, artist, metadata_cache), ""
         except budget.Expired:
             raise
         except Exception as e:

@@ -1,21 +1,65 @@
-"""On-disk store of reference features, keyed by source URL.
-
-Only features and metadata are stored, never audio. A URL fetched once is
-never fetched again, and the store doubles as a growing private index.
-"""
+"""Disk caches for reference features, recognizer landmarks and catalogue metadata."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
 
-from .features import FEATURE_VERSION
+from .features import FEATURE_VERSION, FPS
 from . import budget
+
+META_TTL = 7 * 86400
+MAX_META_BYTES = 512 * 1024
+
+
+class MetadataCache:
+    def __init__(self, root):
+        self.root = Path(root) / 'meta' if root else None
+
+    def _path(self, key):
+        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+        return self.root / (digest + '.json')
+
+    def get(self, key):
+        if self.root is None:
+            return None
+        try:
+            with self._path(key).open('rb') as handle:
+                stat = os.fstat(handle.fileno())
+                if time.time() - stat.st_mtime < META_TTL and stat.st_size <= MAX_META_BYTES:
+                    value = json.load(handle)
+                    if isinstance(value, list):
+                        return value
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def put(self, key, rows):
+        if self.root is None:
+            return
+        tmp = None
+        try:
+            payload = json.dumps(rows, allow_nan=False).encode()
+            if len(payload) > MAX_META_BYTES:
+                return
+            self.root.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.root, suffix='.tmp', delete=False) as handle:
+                tmp = handle.name
+                handle.write(payload)
+            os.replace(tmp, self._path(key))
+        except (OSError, ValueError, TypeError):
+            pass
+        finally:
+            if tmp:
+                with suppress(OSError):
+                    Path(tmp).unlink(missing_ok=True)
 
 
 class FeatureCache:
@@ -77,6 +121,31 @@ class FeatureCache:
             raise
         except Exception:
             return []  # retrieval is optional; never let it disable verification
+
+    def clip_match(self, feats):
+        if not self.root:
+            return None
+        from .retrieval import ClipLandmarkIndex
+        try:
+            return ClipLandmarkIndex(self.root).lookup(feats)
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            return None
+
+    def remember_clip(self, feats, hit, seconds):
+        if not self.root or not hit.title or not hit.artist:
+            return
+        from .retrieval import ClipLandmarkIndex
+        # Associate the lead only with the audio that produced the provider hit.
+        start = round(hit.clip_start * FPS)
+        end = start + round(seconds * hit.rate * FPS)
+        track = {'title': hit.title, 'artist': hit.artist, 'isrc': hit.isrc,
+                 'links': list(hit.links or []), 'service': hit.service}
+        if hit.url:
+            track['links'].append((hit.service, hit.url))
+        try:
+            ClipLandmarkIndex(self.root).put(feats[:, start:end], track)
+        except (OSError, ValueError, sqlite3.Error, budget.Expired):
+            pass
 
     def put(self, key: str, feats: np.ndarray, meta: dict) -> None:
         if not self.root:

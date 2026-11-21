@@ -2,6 +2,9 @@
 import re
 from urllib.parse import urlsplit
 
+from .retrieval import CLIP_ROUTE
+from .sources import title_matches
+
 STEPS = [
     (re.compile(r"^Asking (Shazam|AudD)"), "Checking the big music catalogues"),
     (re.compile(r"local index"), "Comparing with recordings we already know"),
@@ -18,8 +21,79 @@ def _speed(rate: float, pitch: float) -> dict:
     return {"big": f"{rate * 100:.1f}%", "note": f"{word}, {how}. Play the original at {rate:.2f}× to match your clip.", "tip": ""}
 
 
+def _hint_links(hint: dict) -> list[dict]:
+    """Format listening links from a recogniser hint, streaming platforms first."""
+    streaming, fallback, seen = [], [], set()
+    raw = list(hint.get("links") or [])
+    if hint.get("url"):
+        raw.append((hint.get("service") or "Shazam", hint["url"]))
+    order = {"spotify": 0, "apple music": 1, "deezer": 2, "bandcamp": 3, "youtube": 4, "soundcloud": 5}
+    for entry in raw:
+        if isinstance(entry, dict):
+            label = str(entry.get("label") or entry.get("platform") or "")
+            url = str(entry.get("url") or "")
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            label, url = str(entry[0]), str(entry[1])
+        else:
+            continue
+        if not url.startswith(("http://", "https://")):
+            continue
+        host = (urlsplit(url).hostname or "").lower()
+        clean_label = re.sub(r"\s*\(search\)$", "", label).strip() or host
+        key = clean_label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        item = {"label": clean_label, "url": url, "search": "(search)" in label.lower() or "/search/" in url}
+        if "shazam." in host or "audd." in host:
+            fallback.append(item)
+        else:
+            streaming.append((order.get(key, 9), item))
+    streaming.sort(key=lambda pair: pair[0])
+    out = [item for _, item in streaming]
+    return (out or fallback)[:6]
+
+
+def related_evidence(result: dict, report: dict) -> bool:
+    if result.get('decision') != 'related' or result.get('error'):
+        return False
+    if result.get('source') != 'bandcamp' or result.get('audio', 'full') != 'full':
+        return True
+    title = result.get('title', '')
+    hints = report.get('shazam_hints') or []
+    clues = [report.get('title')] + [h.get('title') for h in hints if isinstance(h, dict)]
+    return any(title_matches(clue, title) for clue in clues) or (
+        result.get('windows_on_one_line', 0) >= 3
+        and result.get('coverage', 0) >= .65
+        and result.get('holdout_similarity', 0) >= .40
+        and result.get('detail_similarity', 0) >= .22
+        and result.get('onset_similarity', 0) >= .40
+        and result.get('timing_spread_s', float('inf')) <= .22
+    )
+
+
+def _hint_summary(hint, fast):
+    return {
+        'verdict': 'unconfirmed',
+        'title': hint['title'],
+        'artist': hint.get('artist') or '',
+        'service': hint.get('service') or 'Recognition service',
+        'links': _hint_links(hint),
+        'fast_pass': fast,
+        'message': (
+            'Quick fingerprint match — not yet verified against the full audio. Listen to check, or run a verification check below for exact recording confirmation and playback speed.'
+            if fast else
+            'A recognition service suggested this track, but we could not confirm it against a full recording. Listen to check, or add a clue to search again.'
+        ),
+    }
+
+
 def _summarise(report: dict) -> dict:
     """Pick the best result from a songfinder JSON report and phrase it for the page."""
+    hints = [h for h in (report.get('shazam_hints') or []) if isinstance(h, dict) and h.get('title')]
+    fast = report.get('mode') == 'fast'
+    if hints and fast and report.get('route') == CLIP_ROUTE:
+        return _hint_summary(hints[0], fast)
     order = {"exact": 2, "probable": 1}
     rs = [r for r in report.get("results", []) if not r.get("error") and r.get("decision") in order]
     rs.sort(key=lambda r: (order[r["decision"]], r["decision"] == "exact" and r.get("audio") == "full",
@@ -32,14 +106,14 @@ def _summarise(report: dict) -> dict:
             return {'verdict':'tune', 'title':top['title'],
                     'reference_artist':top.get('artist',''), 'reference_url':top['url'],
                     'message':'The musical phrases resemble this song, but we could not confirm the same recording. Compare the reference below.'}
-        if any(r.get('decision')=='related' for r in report.get('results',[])):
+        if hints:
+            return _hint_summary(hints[0], fast)
+        if any(related_evidence(r, report) for r in report.get('results', [])):
             return {'verdict':'related','message':'We found a similar arrangement, but could not confirm the same recording. Add the performer or title to try again.'}
         if report.get('search_limits'):
             return {'verdict':'unavailable','message':'We checked several recordings but reached the comparison limit without a match. Add a title or performer to focus the next search.'}
         if any(isinstance(issue,dict) and issue.get('kind') for issue in report.get('provider_issues',[])):
             return {'verdict':'unavailable','message':'Some music services were unavailable or at their request limit. We could not confirm a recording. Please retry later.'}
-        if report.get('shazam_hints'):
-            return {'verdict':'unconfirmed','message':'A recognition service suggested a song, but the available audio did not confirm its recording. Add the performer or title to narrow the search.'}
         return {"verdict": "none"}
     top = rs[0]
     title, artist = top.get("title") or "Untitled", top.get("artist") or ""

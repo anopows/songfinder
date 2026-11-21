@@ -11,18 +11,21 @@ import time
 
 from . import __version__
 from .audio import DecodeError
-from .cache import FeatureCache
+from .cache import FeatureCache, MetadataCache
 from .features import BPO
 from .matcher import Query, describe_speed
 from .pipeline import Result, evaluate_candidate, gather, identify, prepare_query, rank
 from . import recognise as recognise_mod, budget
 from .links import HOW_TEXT, Spotify, build_links, format_links
+from .presentation import related_evidence
 from .recognise import RATES, clean_title, recognise, recognise_audd
+from .retrieval import CLIP_ROUTE
 
 LINK_SEARCH_LIMIT = 40       # candidates checked when hunting a full-length copy
 VERSION_SEARCH_LIMIT = 120   # candidates checked across other versions of a title
 from .sources import (DEFAULT_SOURCES, SOURCES, Candidate, candidate_from_ref,
-                      artist_variants, candidates_from_text, clean_channel, title_matches, tokens)
+                      artist_variants, candidates_from_text, clean_channel, lookup_deezer_isrc,
+                      title_matches, tokens)
 
 
 def _mmss(t: float) -> str:
@@ -70,6 +73,7 @@ def result_dict(r: Result) -> dict:
                   "holdout_similarity": round(v.holdout_similarity,4),
                   "detail_similarity": round(v.detail_similarity,4),
                   "onset_similarity": round(v.onset_similarity,4),
+                  "timing_spread_s": round(v.timing_spread, 3),
                   "holdout_seconds": round(v.holdout_seconds,2),
                   "holdout_windows": v.holdout_windows,
                   "segments": [[a, b, round(s, 3)] for a, b, s in v.segments]})
@@ -98,7 +102,7 @@ def print_match(r: Result, n_windows_total: int) -> None:
               f"{_mmss(h.ref_start)}-{_mmss(h.ref_end)}   score {h.score:.2f}")
 
 
-def print_report(ranked: list[Result], q: Query) -> int:
+def print_report(ranked: list[Result], q: Query, report: dict | None = None) -> int:
     scored = [r for r in ranked if r.evaluation and not r.skipped]
     # Among exact matches, lead with a full-length source rather than a preview.
     scored.sort(key=lambda r: (r.decision == "exact", r.decision == "exact"
@@ -144,7 +148,7 @@ def print_report(ranked: list[Result], q: Query) -> int:
             w = ev.fit.n_windows if ev.fit else 0
             peak = max((h.score for h in ev.fit.inliers), default=0.0) if ev.fit else 0.0
             tag = ""
-            if r.decision == "related":
+            if related_evidence(result_dict(r), report or {}):
                 tag = f"  [same arrangement, other recording: timing wanders {ev.verification.timing_spread:.2f} s]"
             print(f"  full-clip {sim:.2f}, {w} window(s), best window {peak:.2f}   {r.candidate.label[:70]}{tag}")
     errors = [r for r in ranked if r.error]
@@ -178,7 +182,11 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
          f"speeds {q.rates[0] * 100:.0f}%-{q.rates[-1] * 100:.0f}%")
     ranked: list[Result] = []
     seen: set[str] = set()
-    notes = {"route": "", "hints": [], "fingerprints": 0, "links": [], "audd_calls": 0, "provider_issues": [], "recognition": {}, "stages": [], "search_limits": []}
+    fast = bool(getattr(a, "fast", False))
+    metadata_cache = MetadataCache(getattr(cache, "root", None))
+    clip_match = getattr(cache, "clip_match", None)
+    remember_clip = getattr(cache, "remember_clip", None)
+    notes = {"route": "", "mode": "fast" if fast else "deep", "hints": [], "fingerprints": 0, "links": [], "audd_calls": 0, "provider_issues": [], "recognition": {}, "stages": [], "search_limits": []}
     def issue(source,kind):
         value={'source':source,'kind':kind}
         if value not in notes['provider_issues']:notes['provider_issues'].append(value)
@@ -205,7 +213,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
     def catalogue(title,artist):
         found = []
         with stage('catalogue discovery', 25):
-            found = gather(title,artist,sources,emit,on_issue=issue)
+            found = gather(title,artist,sources,emit,on_issue=issue,metadata_cache=metadata_cache)
         return found
 
     def recognition_event(provider):
@@ -288,16 +296,25 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
         if not full or found_full():
             return
         emit(f'Confirmed against a preview; looking for a full-length "{title}" by {artist}:')
-        check(gather(title, artist, full, emit,on_issue=issue)[:LINK_SEARCH_LIMIT], "full-length copies", notes["route"])
+        check(gather(title, artist, full, emit,on_issue=issue,metadata_cache=metadata_cache)[:LINK_SEARCH_LIMIT],
+              "full-length copies", notes["route"])
 
-    def ask_shazam(rates, budget: int, label: str, patience: int = 3) -> None:
+    def record_hints(hits) -> None:
+        for h in hits[:2]:
+            entry = {"title": h.title, "artist": h.artist, "url": h.url, "isrc": h.isrc,
+                     "assumed_rate": h.rate, "mode": h.mode, "links": h.links or [],
+                     "service": h.service}
+            if not any(x.get("title") == entry["title"] and x.get("artist") == entry["artist"] for x in notes["hints"]):
+                notes["hints"].append(entry)
+
+    def ask_shazam(rates, budget: int, label: str, patience: int = 3, verify_hits: bool = True) -> None:
         if budget <= 0:
             return
         emit(f"Asking Shazam, {label} (fingerprints only, no audio is sent):")
         try:
             before = notes['fingerprints']
             hits = []
-            with stage('Shazam '+label, 45):
+            with stage('Shazam '+label, 25 if fast else 45):
                 stage_remaining = lambda: recognise_mod.time_remaining(remaining)
                 hits, calls = recognise(clip, q.duration, rates=rates, max_calls=budget, log=emit,
                     patience=0 if remaining else patience, on_issue=issue, remaining=stage_remaining,
@@ -307,19 +324,37 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
             issue('shazam','unavailable')
             emit(f"  {e}")
             return
-        follow(hits)
+        if remember_clip:
+            for hit in hits[:2]:
+                remember_clip(q.F, hit, recognise_mod.SNIPPET_S)
+        if verify_hits:
+            follow(hits)
+        elif hits:
+            record_hints(hits)
+            notes['route'] = notes['route'] or 'Shazam (quick)'
+            publish()
 
-    def ask_audd() -> None:
+    def ask_audd(rates=None, max_calls: int | None = None, verify_hits: bool = True) -> None:
         emit("Asking AudD (sends a 15 s audio excerpt):")
         hits = []
         before = notes['audd_calls']
-        with stage('AudD fallback', 35):
-            hits, calls = recognise_audd(clip, q.duration, rates=[0.9, 1.1], max_calls=a.audd_calls,
+        use_rates = [0.9, 1.1] if rates is None else rates
+        use_calls = a.audd_calls if max_calls is None else max_calls
+        with stage('AudD fallback', 20 if fast else 35):
+            hits, calls = recognise_audd(clip, q.duration, rates=use_rates, max_calls=use_calls,
                 log=emit, on_issue=issue, remaining=lambda: recognise_mod.time_remaining(remaining),
                 on_attempt=recognition_event('audd'))
             notes['audd_calls'] = max(notes['audd_calls'], before+calls)
         publish()
-        follow(hits)
+        if remember_clip:
+            for hit in hits[:2]:
+                remember_clip(q.F, hit, recognise_mod.AUDD_SNIPPET_S)
+        if verify_hits:
+            follow(hits)
+        elif hits:
+            record_hints(hits)
+            notes['route'] = notes['route'] or 'AudD (quick)'
+            publish()
 
     def follow(hits) -> None:
         """Verify a recogniser's answers against audio; find links once one is confirmed."""
@@ -336,7 +371,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
                 direct.append(Candidate("shazam", h.url or h.preview_url, h.title, h.artist,
                                         audio_kind="preview", audio_url=h.preview_url, wanted=title))
             try:
-                dz = SOURCES["deezer"].by_isrc(h.isrc, title) if "deezer" in sources else None
+                dz = lookup_deezer_isrc(h.isrc, title, metadata_cache) if "deezer" in sources else None
             except Exception:
                 dz = None
             if dz:
@@ -375,8 +410,25 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
         given += got
     check(given, "your links", "your links")
     if not found():
-        with stage("fingerprint retrieval", 10):
+        with stage("fingerprint retrieval", 5 if fast else 10):
             check(index(entries=cache.shortlist(q.F)), "fingerprint shortlist", "local fingerprints", cached=True)
+    if fast:
+        if not found() and clip_match:
+            with stage("clip landmark cache", 3):
+                track = clip_match(q.F)
+                if track:
+                    notes["hints"].append(track)
+                    notes["route"] = CLIP_ROUTE
+            if notes["route"] == CLIP_ROUTE:
+                return ranked, q, notes, True
+        use_shazam = a.shazam
+        if use_shazam and not found():
+            ask_shazam([1.0], min(2, a.shazam_calls), "clip as recorded", patience=0, verify_hits=False)
+        if a.audd and not found() and not notes["hints"]:
+            ask_audd(rates=[], max_calls=min(1, a.audd_calls), verify_hits=False)
+        if not notes["route"] and any(r.decision in ("exact", "probable") for r in ranked):
+            notes["route"] = "preview only"
+        return ranked, q, notes, bool(seen)
     if a.title and not found():
         with stage("title index", 35):
             check(index(a.title), "local index entries for the title", "local index", quick=True, cached=True)
@@ -388,7 +440,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
     use_shazam = a.shazam
     # 2. Cheapest first: one round of Shazam on the unmodified clip (a few seconds).
     if use_shazam and not found():
-        ask_shazam([1.0], min(3, a.shazam_calls), "clip as recorded", patience=1)
+        ask_shazam([1.0], min(2, a.shazam_calls), "clip as recorded", patience=1)
     # Give the independent provider a turn before slow speed retries.
     if a.audd and not found():
         ask_audd()
@@ -397,7 +449,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
         ask_shazam(RATES[1:], a.shazam_calls - notes["fingerprints"], "speed-corrected")
     # Broad offline fallback comes last: it must never starve recognition.
     # 3. Everything matched before: the local index. No network, any speed.
-    if not found() and (a.index or not (a.title or given)):
+    if not found() and a.index:
         with stage("local index fallback", 40):
             check(index(), "recordings already in the local index", "local index", quick=True, cached=True)
     if not notes["route"] and any(r.decision in ("exact", "probable") for r in ranked):
@@ -417,15 +469,18 @@ def _report(clip: str, q: Query, ranked: list[Result], notes: dict, title, cache
     """Everything known about one clip, with listening links (Spotify first) once identified."""
     data = {"clip": os.path.basename(clip), "clip_seconds": round(q.duration, 2),
             "title": title, "bands_per_octave": BPO, "route": notes["route"],
+            "mode": notes.get("mode", "deep"),
             "provider_issues": notes.get("provider_issues",[]), "shazam_hints": notes["hints"], "fingerprints_sent": notes["fingerprints"],
             "audd_calls": notes.get("audd_calls", 0), "recognition": notes.get("recognition", {}),
             "stages": notes.get("stages", []), "search_limits": notes.get("search_limits", []),
             "results": [result_dict(r) for r in ranked if not r.skipped]}
-    try:
-        with budget.limit(15):
-            data.update(build_links(data, q, cache, spotify, _log))
-    except budget.Expired:
-        data.setdefault("search_limits", []).append("listening links")
+    if data["route"] != CLIP_ROUTE and (
+            notes.get("mode") != "fast" or any(r.decision in ("exact", "probable") for r in ranked if not r.skipped)):
+        try:
+            with budget.limit(15):
+                data.update(build_links(data, q, cache, spotify, _log))
+        except budget.Expired:
+            data.setdefault("search_limits", []).append("listening links")
     return data
 
 
@@ -448,7 +503,7 @@ def _print_hints(ranked: list[Result], notes: dict, data: dict | None = None) ->
     if notes["hints"] and not (top and top.decision == "exact"):
         print("\nRecognisers suggested (not confirmed against audio):")
         for h in notes["hints"]:
-            print(f"  \"{h['title']}\" by {h['artist']}  {h['url']}")
+            print(f"  \"{h['title']}\" by {h['artist']}  {h.get('url', '')}".rstrip())
 
 
 def cmd_identify(a) -> int:
@@ -461,7 +516,7 @@ def cmd_identify(a) -> int:
         _log("Nothing to check. Give --title, --urls, or --shazam, or build up the local index.")
         return 2
     data = _report(a.clip, q, ranked, notes, a.title, cache, Spotify())
-    code = print_report(ranked, q)
+    code = print_report(ranked, q, data)
     _print_hints(ranked, notes, data)
     if a.json:
         _write_json(a.json, data)
@@ -498,7 +553,7 @@ def cmd_batch(a) -> int:
         data = _report(clip, q, ranked, notes, a.title, cache, spotify)
         _write_json(stem + ".json", data)
         with open(stem + ".txt", "w", encoding="utf-8") as fh, contextlib.redirect_stdout(fh):
-            print_report(ranked, q)
+            print_report(ranked, q, data)
             _print_hints(ranked, notes, data)
         row = _summary_row(group, name, data)
         rows.append(row)

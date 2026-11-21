@@ -458,15 +458,25 @@ def decide(fit: Fit, ver: Verification) -> str:
     independent = (ver.holdout_windows >= 2 and ver.holdout_seconds >= 4
                    and ver.holdout_similarity >= .22 and ver.detail_similarity >= .12
                    and ver.onset_similarity >= .30)
-    strong = ver.similarity >= PROB_SIM and ver.z >= PROB_Z
-    if strong and not independent:return "related"
+    short_independent = (ver.holdout_windows >= 1 and ver.holdout_seconds >= 1.5
+                         and ver.similarity >= .75 and ver.holdout_similarity >= .65
+                         and ver.detail_similarity >= .25 and ver.onset_similarity >= .35
+                         and ver.z >= PROB_Z)
+    ambient_identity = (ver.holdout_windows >= 2 and ver.holdout_seconds >= 8.0
+                        and ver.similarity >= .90 and ver.holdout_similarity >= .90
+                        and ver.detail_similarity >= .80 and ver.onset_similarity >= .75
+                        and ver.z >= 4.0)
+    strong = (ver.similarity >= PROB_SIM and ver.z >= PROB_Z) or ambient_identity
+    if strong and not (independent or short_independent or ambient_identity):
+        return "related"
     if strong and ver.timing_spread > MAX_TIMING_SPREAD_S:
         return "related"                # same arrangement, but not this recording
     # Nearly identical independent detail/attacks are direct evidence even when
     # a short reference gives a broad null distribution (e.g. a repeating phrase).
-    near_identity=(ver.similarity>=.90 and ver.holdout_similarity>=.90
-                   and ver.detail_similarity>=.85 and ver.onset_similarity>=.80 and ver.z>=PROB_Z)
-    if (independent and ver.holdout_similarity >= .45 and ver.detail_similarity >= .25
+    near_identity = (ver.similarity >= .90 and ver.holdout_similarity >= .90
+                     and ver.detail_similarity >= .85 and ver.onset_similarity >= .80
+                     and (ver.z >= PROB_Z or ambient_identity))
+    if ((independent or ambient_identity) and ver.holdout_similarity >= .45 and ver.detail_similarity >= .25
             and ver.similarity >= EXACT_SIM and (ver.z >= EXACT_Z or near_identity) and fit.n_windows >= EXACT_WINDOWS
             and ver.coverage >= EXACT_COVERAGE and ver.overlap_s >= EXACT_OVERLAP_S):
         return "exact"

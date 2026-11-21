@@ -82,7 +82,7 @@ footer{margin-top:auto;padding-top:24px;text-align:center}#recentlinks a{padding
 <p class="small" id="wname"></p><button id="workcopy" class="btn" type="button">Copy link</button>
 <button id="cancel" hidden class="btn" type="button">Cancel</button><p id="cancelmsg" class="small" aria-live="polite"></p>
 <div class="steps" id="steps" aria-live="polite"></div>
-<p class="soft">Most songs take under a minute. Rare or slowed-down recordings can take up to six. You can close this page; the link brings you back.</p>
+<p class="soft">Quick checks usually take a few seconds. Deep or slowed-down searches can take a couple of minutes. You can close this page; the link brings you back.</p>
 </section>
 
 <section id="res" hidden style="display:flex;flex-direction:column;gap:16px">
@@ -94,6 +94,7 @@ footer{margin-top:auto;padding-top:24px;text-align:center}#recentlinks a{padding
 <div class="card"><span class="cap">Clip starts at</span><span class="big" id="start"></span><span class="small" id="startn"></span></div>
 </div>
 
+<div class="card" id="deepbox" hidden><p id="deeptitle" style="font-weight:650"></p><p id="deepnote" class="small"></p><button class="btn" id="deepbtn" type="button"></button><p id="deepmsg" class="small" aria-live="polite"></p></div>
 <details id="evidence" class="card"><summary>Why this result?</summary><p id="why" class="small"></p></details>
 <div class="card" id="feedback"><p>Is this the right recording?</p><div class="grid"><button class="btn" id="yes">Yes</button><button class="btn" id="no">No</button></div><p class="small" id="feedbackmsg" aria-live="polite"></p></div>
 <details id="retry" class="card" hidden><summary>Not right? Search again with a clue</summary><form id="retryform" class="stack"><p class="small">We still have your audio, so there is nothing to upload.</p>

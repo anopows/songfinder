@@ -46,7 +46,7 @@ async function start(){
   if(id){show("work");poll()}else{show("home");recent()}
  }catch(e){fail("The service is unavailable. Please refresh in a moment.")}
 }
-const verdictLabel=v=>({exact:"Exact match",probable:"Likely match",none:"No match",related:"Different recording",tune:"Possible song",unconfirmed:"Unconfirmed",unavailable:"Checking incomplete",timeout:"Out of time",cancelled:"Cancelled",error:"File problem"})[v]||"Searching";
+const verdictLabel=v=>({exact:"Exact match",probable:"Likely match",none:"No match",related:"Different recording",tune:"Possible song",unconfirmed:"Quick match",unavailable:"Checking incomplete",timeout:"Out of time",cancelled:"Cancelled",error:"File problem"})[v]||"Searching";
 async function recent(){
  let items=[];try{items=JSON.parse(localStorage.getItem("sf_recent")||"[]")}catch(e){}
  items=await Promise.all(items.filter(item=>/^[A-Za-z0-9_-]{22}$/.test(item.id)).map(async item=>{
@@ -143,17 +143,31 @@ function render(j){
     return false}
   remember({id:j.id,name:j.name,title:j.title,verdict:j.verdict,created:j.created,clip_key:j.clip_key});
   show("res");const hit=j.verdict==="exact"||j.verdict==="probable";
+  const quick=j.verdict==="unconfirmed"&&Boolean(j.title);
   $("facts").hidden=!hit;$("links").replaceChildren();$("rmsg").hidden=true;$("rartist").textContent="";
+  $("deepbox").hidden=true;
   if(hit){
     $("tag").textContent=j.verdict==="exact"?"Exact match":"Likely match";$("tag").style.color=j.verdict==="exact"?"var(--ok)":"var(--warm)";
     $("rtitle").textContent=j.title;$("rartist").textContent=[j.artist,j.album].filter(Boolean).join(" · ");
-    j.links.filter(l=>/^https?:\/\//.test(l.url)).forEach((l,i)=>{const a=document.createElement("a");a.className="btn"+(i?"":" brass");a.href=l.url;a.rel="noopener noreferrer";a.target="_blank";a.textContent=(l.search?"Search on ":(i?"Also on ":"Listen on "))+l.label;$("links").append(a)});
+    (j.links||[]).filter(l=>/^https?:\/\//.test(l.url)).forEach((l,i)=>{const a=document.createElement("a");a.className="btn"+(i?"":" brass");a.href=l.url;a.rel="noopener noreferrer";a.target="_blank";a.textContent=(l.search?"Search on ":(i?"Also on ":"Listen on "))+l.label;$("links").append(a)});
     $("sbig").textContent=j.speed.big;$("snote").textContent=j.speed.note;
     $("start").textContent=j.starts_at||"n/a";$("startn").textContent=j.starts_at?"into the recording":"Start not available from a short sample";
     const notes=[];
     if(j.preview_only)notes.push("Checked against a short sample, not the full track.");
     if(j.verdict==="probable")notes.push("This sounds like the same recording, but we couldn't confirm it. Have a listen.");
     $("rmsg").textContent=notes.join(" ");$("rmsg").hidden=!notes.length;
+  }else if(quick){
+    $("tag").textContent=j.fast_pass?"Quick match":"Possible match";$("tag").style.color="var(--warm)";
+    $("rtitle").textContent=j.title;$("rartist").textContent=j.artist||"";
+    $("rmsg").textContent=j.message||"";$("rmsg").hidden=!j.message;
+    (j.links||[]).filter(l=>/^https?:\/\//.test(l.url)).forEach((l,i)=>{const a=document.createElement("a");a.className="btn"+(i?"":" brass");a.href=l.url;a.rel="noopener noreferrer";a.target="_blank";a.textContent=(l.search?"Search on ":(i?"Also on ":"Listen on "))+l.label;$("links").append(a)});
+    if(j.can_retry&&j.fast_pass){
+      $("deepbox").hidden=false;
+      $("deeptitle").textContent="Want to check if it's really matching?";
+      $("deepnote").textContent="We'll compare your clip directly against full recordings and measure whether it was slowed down or sped up.";
+      $("deepbtn").textContent="Verify exact recording & speed";$("deepbtn").disabled=false;$("deepmsg").textContent="";
+    }
+    if(!j.fast_pass)$("retry").open=true;
   }else if(j.verdict==="tune"){
     $("tag").textContent="Possible song";$("tag").style.color="var(--warm)";
     $("rtitle").textContent=j.title;$("rartist").textContent=j.reference_artist?"Compared with a recording by "+j.reference_artist:"";
@@ -162,14 +176,20 @@ function render(j){
     $("retry").open=true;
   }else{
     const copy=noMatchCopy[j.verdict]||noMatchCopy.none;
-    $("tag").textContent="";$("rtitle").textContent=copy[0];$("rmsg").textContent=j.message||copy[1];$("rmsg").hidden=!copy[1];
+    $("tag").textContent="";$("rtitle").textContent=copy[0];$("rmsg").textContent=j.message||copy[1];$("rmsg").hidden=!(j.message||copy[1]);
     if(j.verdict==="error"&&j.error_kind!=="file"){
       $("rtitle").textContent="We couldn't finish checking";$("rmsg").textContent=j.message||"Please try again in a few minutes.";$("rmsg").hidden=false;
+    }
+    if(j.can_retry&&j.mode==="fast"&&j.verdict!=="cancelled"&&j.verdict!=="error"){
+      $("deepbox").hidden=false;
+      $("deeptitle").textContent="Slowed down, sped up, or rare?";
+      $("deepnote").textContent="The quick check only tests original speed. Run a deeper search using your saved audio.";
+      $("deepbtn").textContent="Run deep & slowed-down search";$("deepbtn").disabled=false;$("deepmsg").textContent="";
     }
     $("retry").open=true;
   }
   $("evidence").hidden=!hit;$("why").textContent=hit?"We compared the sound in your clip with "+(j.preview_only?"a sample of":"the full")+" recording, checking that musical passages agree at the same speed. This is an estimate; please listen and let us know if it is right.":"";
-  $("feedback").hidden=!hit||id==="example";$("feedbackmsg").textContent=j.feedback==="yes"?"Thanks, good to know.":j.feedback==="no"?"Thanks. Add a clue below and we’ll look again.":"";if(j.feedback==="no")$("retry").open=true;
+  $("feedback").hidden=!(hit||quick)||id==="example";$("feedbackmsg").textContent=j.feedback==="yes"?"Thanks, good to know.":j.feedback==="no"?"Thanks. Add a clue below and we’ll look again.":"";if(j.feedback==="no")$("retry").open=true;
   return true}
 async function poll(){
   let j;try{const r=await fetch(id==="example"?"/api/example":"/api/clips/"+id);j=await responseValue(r);if(!r.ok)return fail(j.error||"We don't have this clip.")}catch(e){return setTimeout(poll,4000)}
@@ -180,8 +200,13 @@ for(const answer of ["yes","no"])$(answer).onclick=async()=>{try{await api("/api
  if(answer==="no"&&!$("retry").hidden){$("retry").open=true;$("retry").scrollIntoView({behavior:"smooth",block:"nearest"});$("retrytitle").focus()}}catch(e){$("feedbackmsg").textContent=e.message}};
 $("retryform").onsubmit=async event=>{
  event.preventDefault();$("retrybutton").disabled=true;$("retrymsg").textContent="Starting a new search…";
- try{const job=await api("/api/clips/"+id+"/retry",{title:$("retrytitle").value,artist:$("retryartist").value});remember({id:job.id,clip_key:currentClipKey||id,created:Date.now()/1000});location.href="/c/"+job.id}
+ try{const job=await api("/api/clips/"+id+"/retry",{title:$("retrytitle").value,artist:$("retryartist").value,mode:"deep"});remember({id:job.id,clip_key:currentClipKey||id,created:Date.now()/1000});location.href="/c/"+job.id}
  catch(e){$("retrymsg").textContent=e.message;$("retrybutton").disabled=false}
+};
+$("deepbtn").onclick=async()=>{
+ $("deepbtn").disabled=true;$("deepmsg").textContent="Starting verification…";
+ try{const job=await api("/api/clips/"+id+"/retry",{title:"",artist:"",mode:"deep"});remember({id:job.id,clip_key:currentClipKey||id,created:Date.now()/1000});location.href="/c/"+job.id}
+ catch(e){$("deepmsg").textContent=e.message;$("deepbtn").disabled=false}
 };
 $("cancel").onclick=async()=>{
  $("cancel").disabled=true;

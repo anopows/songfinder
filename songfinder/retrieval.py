@@ -1,11 +1,12 @@
 """Lossy landmark retrieval; every returned reference still needs audio verification.
 
-Triplets use relative pitch and relative time. Votes propose recordings, never a
-verdict. Missing/corrupt indexes fall back to the ordinary feature catalogue.
+Reference triplets propose recordings for full audio verification. The separate
+clip index can only reuse an unconfirmed recognizer lead.
 """
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
-import hashlib, json, math, sqlite3
+import hashlib, json, os, sqlite3, time
 from pathlib import Path
 import numpy as np
 from . import budget
@@ -13,6 +14,12 @@ from scipy.ndimage import maximum_filter
 from .features import BPO, FPS, FEATURE_VERSION
 
 VERSION='triplet-v1:'+FEATURE_VERSION
+MAX_HASH_POSTINGS = 256
+MAX_QUERY_HASH_ANCHORS = 64
+CLIP_VERSION = 'pair-v1:' + FEATURE_VERSION
+CLIP_TTL = 30 * 86400
+CLIP_LIMIT = 512
+CLIP_ROUTE = 'cached clip landmarks'
 
 def landmarks(f, expand=False):
     peaks=[]
@@ -24,7 +31,8 @@ def landmarks(f, expand=False):
     peaks.sort()
     for i,(ta,fa,_) in enumerate(peaks):
         nearby=[]
-        for tb,fb,amp in peaks[i+1:]:
+        for j in range(i+1, len(peaks)):
+            tb,fb,amp = peaks[j]
             if tb-ta>3*FPS:break
             if 2<tb-ta and abs(fb-fa)<48:nearby.append((tb,fb,amp))
         ends=sorted((p for p in nearby if p[0]-ta>=FPS//2),key=lambda p:p[2],reverse=True)[:2]
@@ -35,6 +43,18 @@ def landmarks(f, expand=False):
                 ratio=round((tb-ta)/(tc-ta)*31)
                 for r in range(max(0,ratio-1),min(31,ratio+1)+1) if expand else (ratio,):
                     yield (df1<<14 | df2<<6 | r,ta,fa,tc-ta)
+
+
+def bounded_postings(con, statement, query, cap):
+    """Probe each indexed hash at most cap + 1 times and ignore stop hashes."""
+    cursor = con.cursor()
+    for h, anchors in query.items():
+        budget.check()
+        if len(anchors) > MAX_QUERY_HASH_ANCHORS:
+            continue
+        rows = cursor.execute(statement, (h, cap + 1)).fetchall()
+        if rows and len(rows) <= cap:
+            yield h, anchors, rows
 
 class LandmarkIndex:
     def __init__(self,root):self.root=Path(root);self.path=self.root/'retrieval.sqlite3'
@@ -70,13 +90,11 @@ class LandmarkIndex:
         for h,t,b,dt in landmarks(f,expand=True):query[h].append((t,b,dt))
         votes=defaultdict(Counter)
         with closing(self.connect()) as c:
-            keys=list(query)
-            for a in range(0,len(keys),300):
-                budget.check()
-                batch=keys[a:a+300]
-                for h,rid,t,b,dt in c.execute('SELECT * FROM hashes WHERE h IN ('+','.join('?'*len(batch))+')',batch):
-                    budget.check()
-                    for qt,qb,qdt in query[h]:
+            c.execute('BEGIN')
+            postings = 'SELECT recording,t,f,dt FROM hashes WHERE h=? LIMIT ?'
+            for _, anchors, rows in bounded_postings(c, postings, query, MAX_HASH_POSTINGS):
+                for rid,t,b,dt in rows:
+                    for qt,qb,qdt in anchors:
                         rate=dt/qdt
                         if not .69<=rate<=1.42 or abs(b-qb)>18:continue
                         votes[rid][(round(rate/.025),round((t-rate*qt)/FPS/.6))]+=1
@@ -89,6 +107,125 @@ class LandmarkIndex:
                 row=c.execute('SELECT meta FROM recordings WHERE id=? AND version=?',(rid,VERSION)).fetchone()
                 if row and n>=2:out.append(json.loads(row[0]))
             return out
+
+
+def clip_landmarks(f, *, query=False):
+    """Hash short peak pairs. Only anchor frame numbers accompany stored hashes."""
+    # Key the low-entropy pairs on hosted sites so a cache copy alone cannot
+    # be used to enumerate original frequency and delay buckets.
+    secret = os.environ.get('SONGFINDER_SESSION_SECRET')
+    key = hashlib.sha256(secret.encode()).digest() if secret else b''
+    mask = (f == maximum_filter(f, size=(5, 7))) & (f > .13)
+    frames, bands = np.where(mask.T)
+    strength = f[bands, frames]
+    starts = np.searchsorted(frames, frames + 6)
+    ends = np.searchsorted(frames, frames + 36)
+    for i, (start, first, lo, hi) in enumerate(zip(frames, bands, starts, ends)):
+        if i % 64 == 0:
+            budget.check()
+        for j in np.argsort(strength[lo:hi])[-4:] + lo:
+            delta = int(frames[j] - start)
+            # A one-frame perturbation may put the pair in an adjacent time bucket.
+            delays = {(delta-1)//2, delta//2, (delta+1)//2} if query else (delta//2,)
+            for delay in delays:
+                packed = bytes((int(first)//2, int(bands[j])//2, delay))
+                yield hashlib.blake2b(packed, key=key, person=b'sf-clip-pair-v1', digest_size=8).digest(), int(start)
+
+
+class ClipLandmarkIndex:
+    def __init__(self, root):
+        self.path = Path(root) / 'clip-landmarks.sqlite3'
+
+    def connect(self):
+        con = sqlite3.connect(self.path, timeout=.25)
+        con.execute('PRAGMA foreign_keys=ON')
+        return con
+
+    def put(self, f, track):
+        rows = sorted(set(clip_landmarks(f)))
+        if len({frame for _, frame in rows}) < 12:
+            return
+        meta = json.dumps(track, sort_keys=True)
+        fingerprint = hashlib.sha256(meta.encode() + b''.join(
+            h + frame.to_bytes(4, 'big') for h, frame in rows)).digest()
+        now = time.time()
+        with closing(self.connect()) as con, con:
+            con.executescript('''PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS clips(
+                    id INTEGER PRIMARY KEY, fingerprint BLOB UNIQUE,
+                    created REAL NOT NULL, version TEXT NOT NULL, track TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS hashes(
+                    h BLOB NOT NULL, clip INTEGER REFERENCES clips(id) ON DELETE CASCADE,
+                    t INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS clip_hash_lookup ON hashes(h);
+                CREATE INDEX IF NOT EXISTS clip_hash_owner ON hashes(clip);
+            ''')
+            con.execute('BEGIN IMMEDIATE')
+            self._prune(con, now)
+            cursor = con.execute('INSERT OR IGNORE INTO clips(fingerprint,created,version,track) VALUES(?,?,?,?)',
+                                 (fingerprint, now, CLIP_VERSION, meta))
+            if cursor.rowcount:
+                con.executemany('INSERT INTO hashes VALUES (?,?,?)',
+                                ((h, cursor.lastrowid, t) for h, t in rows))
+                self._prune(con, now)
+
+    @staticmethod
+    def _prune(con, now):
+        con.execute('DELETE FROM clips WHERE created<=? OR version!=?', (now-CLIP_TTL, CLIP_VERSION))
+        con.execute('''DELETE FROM clips WHERE id IN
+                    (SELECT id FROM clips ORDER BY created DESC, id DESC LIMIT -1 OFFSET ?)''', (CLIP_LIMIT,))
+
+    def prune(self, now):
+        if self.path.is_file():
+            with closing(self.connect()) as con, con:
+                con.execute('BEGIN IMMEDIATE')
+                self._prune(con, now)
+
+    def lookup(self, f):
+        if not self.path.is_file():
+            return None
+        with closing(self.connect()) as con:
+            con.execute('BEGIN')
+            live = dict(con.execute('SELECT id,track FROM clips WHERE version=? AND created>?',
+                                    (CLIP_VERSION, time.time()-CLIP_TTL)))
+            if not live:
+                return None
+            query = defaultdict(set)
+            for h, frame in clip_landmarks(f, query=True):
+                query[h].add(frame)
+            votes = defaultdict(lambda: defaultdict(set))
+            postings = 'SELECT clip,t FROM hashes WHERE h=? LIMIT ?'
+            for h, anchors, rows in bounded_postings(con, postings, query, 64):
+                for clip, t in rows:
+                    if clip in live:
+                        for qt in anchors:
+                            votes[clip][round((t-qt)/2)].add((qt, h))
+
+        expected = sorted({t for anchors in query.values() for t in anchors})
+        matches = {}
+        for clip, offsets in votes.items():
+            budget.check()
+            best = 0
+            for offset in sorted(offsets, key=lambda o: len(offsets[o]), reverse=True)[:3]:
+                aligned = offsets[offset] | offsets.get(offset-1, set()) | offsets.get(offset+1, set())
+                frames = {frame for frame, _ in aligned}
+                if len(frames) < 12 or max(frames)-min(frames) < 4*FPS:
+                    continue
+                if len({h for _, h in aligned}) < 12 or len({t//FPS for t in frames}) < 4:
+                    continue
+                # Estimate how much of the query's landmark activity supports this offset.
+                support = bisect_right(expected, max(frames)) - bisect_left(expected, min(frames))
+                if len(frames) >= .25 * support:
+                    best = max(best, len(frames))
+            if best:
+                track = json.loads(live[clip])
+                identity = (track['artist'].casefold(), track['title'].casefold())
+                if identity not in matches or best > matches[identity][0]:
+                    matches[identity] = (best, track)
+        ranked = sorted(matches.values(), key=lambda item: item[0], reverse=True)
+        if ranked and (len(ranked) == 1 or ranked[0][0] >= 2 * ranked[1][0]):
+            return ranked[0][1]
+        return None
 
 def rebuild(root):
     """Explicit maintenance operation, outside the request's time budget."""

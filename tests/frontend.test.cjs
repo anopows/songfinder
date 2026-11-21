@@ -79,3 +79,25 @@ test('tune lead names the comparison recording and hides exact timing facts',asy
  assert.equal(e.node('facts').hidden,true);
  assert.equal(e.node('element').href,'https://example.test/track');
 });
+test('quick match renders listening links, feedback, and opt-in verification button',async()=>{
+ const e=await environment();
+ vm.runInContext('render({id:"test",status:"done",mode:"fast",fast_pass:true,verdict:"unconfirmed",title:"Viral Hit",artist:"Some Artist",links:[{label:"Spotify",url:"https://open.spotify.com/track/1",search:false}],message:"Quick fingerprint match",can_retry:true,steps:[]})',e.sandbox);
+ assert.equal(e.node('tag').textContent,'Quick match');
+ assert.equal(e.node('rtitle').textContent,'Viral Hit');
+ assert.equal(e.node('rartist').textContent,'Some Artist');
+ assert.equal(e.node('facts').hidden,true);
+ assert.equal(e.node('feedback').hidden,false);
+ assert.equal(e.node('deepbox').hidden,false);
+ assert.match(e.node('deepbtn').textContent,/Verify exact recording/);
+ let posted;
+ e.sandbox.fetch=async(url,opt)=>{posted={url,body:JSON.parse(opt.body)};return {ok:true,json:async()=>({id:'deep123456789012345678'})}};
+ await e.node('deepbtn').onclick();
+ assert.equal(posted.url,'/api/clips//retry');
+ assert.deepEqual(posted.body,{title:'',artist:'',mode:'deep'});
+});
+test('fast-pass no match offers opt-in deep slowed-down search button',async()=>{
+ const e=await environment();
+ vm.runInContext('render({id:"test",status:"done",mode:"fast",verdict:"none",can_retry:true,steps:[]})',e.sandbox);
+ assert.equal(e.node('deepbox').hidden,false);
+ assert.match(e.node('deepbtn').textContent,/deep & slowed-down/i);
+});

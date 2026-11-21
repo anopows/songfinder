@@ -1,5 +1,5 @@
 """One durable queue worker, networkless upload decode and bounded search children."""
-import fcntl, json, os, shutil, signal, subprocess, sys, time
+import fcntl, hashlib, json, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from . import store, kpi
 
@@ -59,7 +59,7 @@ def decode(jid):
         shutil.rmtree(output_dir,ignore_errors=True)
 
 def process(job):
-    jid=job['id'];started=time.monotonic();stage='decode'
+    jid=job['id'];started=time.monotonic();stage='decode';mode=job.get('mode') or 'deep'
     try:
         if job['cancel_requested']:raise Cancelled()
         audio=store.ROOT/'audio'/f"{job['audio_id']}.m4a"
@@ -67,18 +67,39 @@ def process(job):
         if not audio.is_file():
             if job['audio_id']!=jid or not (store.ROOT/'uploads'/jid).is_file():raise ValueError('Audio is unavailable')
             store.event(jid,'Reading the sound from your file');decode(jid)
+        digest = job.get('audio_hash')
+        if not digest:
+            hasher = hashlib.sha256()
+            with audio.open('rb') as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+            store.update(jid, audio_hash=digest)
+        if not job['hint'] and not job['artist']:
+            cached = store.cached_result_by_hash(digest, mode, exclude_id=jid)
+            if cached:
+                store.event(jid, 'Matched a recently identified clip')
+                store.update(jid, result=json.dumps(cached[0]), report=json.dumps(cached[1]))
+                return
         stage='search'
-        store.event(jid,'Comparing your clip with recordings')
+        store.event(jid,'Checking your clip' if mode=='fast' else 'Comparing your clip with recordings')
         logpath=store.ROOT/'uploads'/f'{jid}.log'
+        search_cap = 60 if mode=='fast' else 360
         try:
             with logpath.open('wb') as log:
-                code=run_bounded([sys.executable,'-m','songfinder.job',jid],max(30,360-(time.monotonic()-started)),jid=jid,stdout=log,stderr=log)
+                code=run_bounded([sys.executable,'-m','songfinder.job',jid],max(30,search_cap-(time.monotonic()-started)),jid=jid,stdout=log,stderr=log)
             if code:
                 # Detailed traces remain private. Bound their size before storing.
                 detail=logpath.read_bytes()[-6000:].decode('utf8','replace')
                 store.update(jid,error=detail)
                 if not json.loads(store.get(jid)['result']).get('verdict'):
-                    store.update(jid,result=json.dumps({'verdict':'error','message':'This search could not finish. Please try another clip.'}))
+                    if 'Clip is too short: need at least 6 seconds of audio' in detail:
+                        err_res={'verdict':'error','error_kind':'file','message':'This clip is too short — please upload at least 6 seconds of audio.'}
+                    elif 'Clip contains no usable audio' in detail:
+                        err_res={'verdict':'error','error_kind':'file','message':'We could not hear enough music in this file. Try a clearer or louder clip.'}
+                    else:
+                        err_res={'verdict':'error','message':'This search could not finish. Please try another clip.'}
+                    store.update(jid,result=json.dumps(err_res))
         finally:logpath.unlink(missing_ok=True)
     except Cancelled:
         store.update(jid,result=json.dumps({'verdict':'cancelled','message':'This search was cancelled.'}))
@@ -86,7 +107,7 @@ def process(job):
         result=json.loads(store.get(jid)['result'])
         if stage=='decode':
             result={'verdict':'error','error_kind':'file','message':'Reading the sound from this file took too long. Try a shorter video or an audio file.'}
-        elif result.get('verdict') not in ('exact','probable','tune'):
+        elif result.get('verdict') not in ('exact','probable','tune','unconfirmed'):
             result={'verdict':'timeout','message':'We reached the search time limit without confirming a match. Try a clearer clip or add the song title.'}
         store.update(jid,result=json.dumps(result),error=stage+' time limit reached')
     except Exception as exc:
@@ -109,7 +130,7 @@ def recover():
                 continue
             result=json.loads(j['result'])
             if j['cancel_requested']:result={'verdict':'cancelled','message':'This search was cancelled.'}
-            elif result.get('verdict') not in ('exact','probable','tune'):result={'verdict':'error','message':'This search was interrupted. Try again with the retained audio if available.'}
+            elif result.get('verdict') not in ('exact','probable','tune','unconfirmed'):result={'verdict':'error','message':'This search was interrupted. Try again with the retained audio if available.'}
             store.finish(c,j['id'],result=result,timed=False)
             (store.ROOT/'uploads'/j['id']).unlink(missing_ok=True)
 

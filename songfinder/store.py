@@ -16,6 +16,7 @@ DISK_FLOOR = 6 * 1024**3
 MAX_UPLOADS_PER_IP = 3
 MAX_UPLOADS = 20
 CACHE_BYTES = 4 * 1024**3
+AUDIO_HASH_ROUTE = 'cached audio hash'
 EMPTY_UPLOAD_SECONDS = 180
 IDLE_UPLOAD_SECONDS = 300
 
@@ -49,12 +50,15 @@ def init():
           used INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, blocked_until REAL NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         ''')
+        c.execute('BEGIN IMMEDIATE')
         kpi.init(c)
         columns={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
         for name,kind in [('artist',"TEXT NOT NULL DEFAULT ''"),('audio_id',"TEXT NOT NULL DEFAULT ''"),
                           ('audio_created','REAL NOT NULL DEFAULT 0'),('cancel_requested','INTEGER NOT NULL DEFAULT 0'),
-                          ('started','REAL'),('finished','REAL'),('recoveries','INTEGER NOT NULL DEFAULT 0'),('upload_ip',"TEXT NOT NULL DEFAULT ''")]:
+                          ('started','REAL'),('finished','REAL'),('recoveries','INTEGER NOT NULL DEFAULT 0'),('upload_ip',"TEXT NOT NULL DEFAULT ''"),
+                          ('mode',"TEXT NOT NULL DEFAULT 'deep'"),('audio_hash',"TEXT NOT NULL DEFAULT ''")]:
             if name not in columns:c.execute(f'ALTER TABLE jobs ADD COLUMN {name} {kind}')
+        c.execute('CREATE INDEX IF NOT EXISTS jobs_audio_hash ON jobs(audio_hash,created)')
         c.execute("UPDATE jobs SET audio_id=id,audio_created=created WHERE audio_id=''")
         c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('ip_salt', secrets.token_hex(32)))
 
@@ -102,11 +106,19 @@ def finish(c, jid, *, result=None, outcome=None, now=None, timed=True):
     else: verdict=verdict.lower()
     def record(con):
         kpi.bump(con,'job.done.'+verdict,now=now)
+        mode_metric = {'fast': 'job.mode.fast', 'deep': 'job.mode.deep'}.get(row['mode'])
+        if row['started'] is not None and mode_metric:
+            kpi.bump(con,mode_metric,now=now)
         if timed and row['started'] is not None:
             kpi.observe(con,'queue_s',max(0,row['started']-row['created']),now=now)
             kpi.observe(con,'process_s',max(0,now-row['started']),now=now)
         try: report=json.loads(row['report'])
         except (ValueError, TypeError): report={}
+        route = report.get('route')
+        if verdict in ('exact', 'probable', 'unconfirmed') and route == AUDIO_HASH_ROUTE:
+            kpi.bump(con,'cache.hit.hash',now=now)
+        elif verdict == 'unconfirmed' and route == 'cached clip landmarks':
+            kpi.bump(con,'cache.hit.clip_landmark',now=now)
         if any(isinstance(issue,dict) and issue.get('kind') for issue in report.get('provider_issues',[])):
             kpi.bump(con,'job.source_issue',now=now)
     kpi_count(c,record)
@@ -129,11 +141,40 @@ def get(jid):
     return dict(row) if row else None
 
 def update(jid, **values):
-    allowed = {'status','received','steps','result','report','feedback','error','owner','cancel_requested','started','finished'}
+    allowed = {'status','received','steps','result','report','feedback','error','owner','cancel_requested','started','finished','audio_hash','mode'}
     if not values.keys() <= allowed: raise ValueError('Invalid fields')
     values['updated'] = time.time()
     with db() as c:
         c.execute('UPDATE jobs SET '+','.join(k+'=?' for k in values)+' WHERE id=?', (*values.values(),jid))
+
+
+def cached_result_by_hash(audio_hash: str, mode: str = 'fast', max_age_s: float = 30 * 86400, exclude_id: str = ''):
+    """Reuse a recent successful identification for an identical decoded audio hash."""
+    if not audio_hash:
+        return None
+    cutoff = time.time() - max_age_s
+    acceptable = ('exact', 'probable', 'unconfirmed') if mode == 'fast' else ('exact', 'probable')
+    with db() as c:
+        rows = c.execute(
+            "SELECT result, report FROM jobs WHERE audio_hash=? AND id!=? AND status='done' AND created>=? AND hint='' AND artist='' ORDER BY created DESC LIMIT 10",
+            (audio_hash, exclude_id, cutoff),
+        ).fetchall()
+    for row in rows:
+        try:
+            res = json.loads(row['result'] or '{}')
+            rep = json.loads(row['report'] or '{}')
+        except (ValueError, TypeError):
+            continue
+        if res.get('verdict') not in acceptable:
+            continue
+        sanitized_report = {
+            k: rep[k] for k in ('clip_seconds', 'route', 'mode', 'shazam_hints', 'links', 'results')
+            if k in rep
+        }
+        sanitized_report['route'] = AUDIO_HASH_ROUTE
+        sanitized_report['mode'] = mode
+        return res, sanitized_report
+    return None
 
 def event(jid, message):
     with db() as c:
@@ -176,7 +217,7 @@ def enqueue(jid):
         c.execute("UPDATE jobs SET status='queued',updated=? WHERE id=?",(time.time(),jid))
         kpi_count(c,kpi.bump,'clip.queued')
 
-def reserve_job(owner, iphash, size, name, hint, artist="", retry_from=None):
+def reserve_job(owner, iphash, size, name, hint, artist="", retry_from=None, mode=None):
     now=time.time()
     # Expiry commits even when the following admission is rate-limited.
     with db() as c:
@@ -205,12 +246,14 @@ def reserve_job(owner, iphash, size, name, hint, artist="", retry_from=None):
                 raise ValueError('This retry is unavailable.')
             if original['audio_created']<now-14*86400 or not (ROOT/'audio'/f"{original['audio_id']}.m4a").is_file():
                 raise ValueError('The retained audio has expired. Please upload again.')
+        resolved_mode = mode if mode in ('fast', 'deep') else ('deep' if (retry_from or hint or artist) else 'fast')
         jid=secrets.token_urlsafe(16)
         c.execute('INSERT INTO jobs(id,created,updated,status,owner,size,name,hint) VALUES (?,?,?,?,?,?,?,?)',
                   (jid,now,now,'uploading',owner,size,name[:120],hint[:120]))
-        c.execute('UPDATE jobs SET artist=?,audio_id=?,audio_created=?,status=?,upload_ip=? WHERE id=?',
+        c.execute('UPDATE jobs SET artist=?,audio_id=?,audio_created=?,status=?,upload_ip=?,mode=?,audio_hash=? WHERE id=?',
                   (artist[:120],original['audio_id'] if original else jid,
-                   original['audio_created'] if original else now,'queued' if original else 'uploading',iphash,jid))
+                   original['audio_created'] if original else now,'queued' if original else 'uploading',iphash,
+                   resolved_mode, original['audio_hash'] if original else '', jid))
         kpi_count(c,kpi.bump,'retry.reserved' if retry_from else 'clip.reserved')
         if not retry_from: kpi_count(c,kpi.bump,'clip.bytes',size)
         c.executemany('INSERT INTO limits VALUES (?,?)',[(limit_key,now),('global',now)])
@@ -255,14 +298,32 @@ def purge(now=None):
         if path.name not in known and path.stat().st_mtime<now-3600:
             if path.is_dir():shutil.rmtree(path)
             else:path.unlink(missing_ok=True)
-    cache_files=sorted((p for p in (ROOT/'cache').rglob('*') if p.is_file() and p.suffix!='.keep' and not p.name.startswith('retrieval.sqlite3')),key=lambda p:p.stat().st_mtime)
-    total=sum(p.stat().st_size for p in cache_files)
-    for p in cache_files:
+    from .cache import META_TTL
+    from .retrieval import ClipLandmarkIndex, LandmarkIndex
+    cache_root = ROOT/'cache'
+    files = []
+    total = 0
+    for path in cache_root.rglob('*'):
+        if not path.is_file() or path.suffix == '.keep' or path.name.startswith('retrieval.sqlite3'):
+            continue
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        if path.name.startswith('clip-landmarks.sqlite3'):
+            total += stat.st_size  # bounded separately; never unlink an active database
+            continue
+        if path.parent == cache_root/'meta' and stat.st_mtime <= now-META_TTL:
+            path.unlink(missing_ok=True)
+            continue
+        files.append((stat.st_mtime, stat.st_size, path))
+        total += stat.st_size
+    for _, size, p in sorted(files):
         if total<=CACHE_BYTES:break
         if p.suffix=='.npz' and p.with_suffix('.keep').exists():continue
-        total-=p.stat().st_size;p.unlink(missing_ok=True)
+        total-=size;p.unlink(missing_ok=True)
 
-    # Remove landmarks for evicted references; keep retrieval storage bounded too.
-    from .retrieval import LandmarkIndex
-    try:LandmarkIndex(ROOT/'cache').prune()
-    except Exception:pass  # cache retrieval remains optional
+    # Both indexes can be unavailable without interrupting job processing.
+    for prune in (LandmarkIndex(cache_root).prune, lambda: ClipLandmarkIndex(cache_root).prune(now)):
+        try:prune()
+        except (OSError, sqlite3.Error):pass

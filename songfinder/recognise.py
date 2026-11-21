@@ -109,7 +109,15 @@ def _variant(clip: str, start: float, mode: str, rate: float, seconds: float = S
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{start:.2f}", "-t", f"{seconds * f:.2f}",
            "-i", clip, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "44100", "-af", af,
            "-f", "s16le", "pipe:1"]
-    pcm = subprocess.run(cmd, capture_output=True, timeout=budget.timeout(60)).stdout
+    limit_s = budget.timeout(60)
+    if limit_s < 0.5:
+        raise budget.Expired("Not enough search budget left to prepare audio snippet")
+    try:
+        pcm = subprocess.run(cmd, capture_output=True, timeout=limit_s).stdout
+    except subprocess.TimeoutExpired as exc:
+        if budget.timeout(60) < 0.5:
+            raise budget.Expired("Search stage budget reached during snippet decode") from exc
+        raise
     buf = io.BytesIO()                      # a piped WAV has no length header; build a proper one
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -371,13 +379,13 @@ def recognise_audd(clip: str, duration: float, rates: list[float] | None = None,
                 raise
             except Exception as e:
                 if on_issue:on_issue('audd','unavailable')
-                log(f"  AudD request failed ({type(e).__name__}: {e})")
+                log(f"  AudD request failed ({type(e).__name__})")
                 break
             if answer.get("status") == "success":
                 store_answer("audd", wav, answer)
         if answer.get("status") != "success":
             if on_issue:on_issue('audd','refused')
-            log(f"  AudD refused: {str(answer.get('error'))[:120]}")
+            log("  AudD refused the request")
             break
         h = _audd_hit(answer.get("result"), mode, rate, start)
         if on_attempt:on_attempt('hits' if h else 'no_match')

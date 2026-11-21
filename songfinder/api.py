@@ -241,9 +241,10 @@ async def create(request:Request):
     size=body.get('size')
     if isinstance(size,bool) or not isinstance(size,int) or not 0<size<=store.MAX_BYTES:
         raise HTTPException(413,'Choose a file up to 500 MB.')
-    name=body.get('name','');hint=body.get('title','');artist=body.get('artist','')
+    name=body.get('name','');hint=body.get('title','');artist=body.get('artist','');mode=body.get('mode')
     if not isinstance(name,str) or not isinstance(hint,str) or not isinstance(artist,str):raise HTTPException(400,'Invalid clip details.')
-    try:jid=store.reserve_job(owner,store.ip_key(ip(request)),size,name,hint.strip(),artist.strip())
+    if mode is not None and mode not in ('fast','deep'):raise HTTPException(400,'Invalid search mode.')
+    try:jid=store.reserve_job(owner,store.ip_key(ip(request)),size,name,hint.strip(),artist.strip(),mode=mode)
     except ValueError as e:
         store.best_count(kpi.bump,'clip.rejected'); raise HTTPException(429,str(e))
     return {'id':jid,'part_bytes':store.PART_BYTES}
@@ -312,11 +313,12 @@ async def status(jid:str,request:Request):
     out['can_retry']=bool(owns and j['status']=='done' and j['audio_created']>=time.time()-14*86400 and (store.ROOT/'audio'/f"{j['audio_id']}.m4a").is_file())
     out['can_cancel']=bool(owns and j['status']!='done')
     out['artist_hint']=j['artist'] if owns else ''
+    out['mode']=j.get('mode') or 'deep'
     if owns:out.update(received=j['received'],clip_key=j['audio_id'])
     out['steps']=json.loads(j['steps']);out.update(json.loads(j['result']))
     # Reformat stored reports so historical results also get the identity fix.
     report=json.loads(j['report'])
-    if report.get('results') and out.get('verdict') in ('exact','probable'):
+    if (report.get('results') and out.get('verdict') in ('exact','probable')) or (report.get('shazam_hints') and out.get('verdict')=='unconfirmed' and not out.get('title')):
         from .presentation import _summarise
         out.update(_summarise(report))
     with store.db() as c:out['ahead']=c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','working') AND created<?",(j['created'],)).fetchone()[0]
@@ -326,9 +328,10 @@ async def status(jid:str,request:Request):
 async def retry(jid:str,request:Request):
     owner=session(request);j=job_or_404(jid);body=await small_json(request)
     if j['owner']!=owner:raise HTTPException(403,'Only the uploader can retry this clip.')
-    title=body.get('title','');artist=body.get('artist','')
+    title=body.get('title','');artist=body.get('artist','');mode=body.get('mode','deep')
     if not isinstance(title,str) or not isinstance(artist,str):raise HTTPException(400,'Invalid search details.')
-    try:new_id=store.reserve_job(owner,store.ip_key(ip(request)),0,j['name'],title.strip(),artist.strip(),retry_from=jid)
+    if mode not in ('fast','deep'):raise HTTPException(400,'Invalid search mode.')
+    try:new_id=store.reserve_job(owner,store.ip_key(ip(request)),0,j['name'],title.strip(),artist.strip(),retry_from=jid,mode=mode)
     except ValueError as e:raise HTTPException(409,str(e))
     return {'id':new_id}
 
