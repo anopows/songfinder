@@ -6,10 +6,11 @@ from .presentation import STEPS, _summarise
 
 def wait_for_recognition_slot(service, deadline):
     # Cooldowns belong to later jobs; do not spend this search waiting them out.
+    gap = recognise.MIN_GAP_S if service == 'shazam' else 2
     while time.monotonic() < deadline:
         budget.check()
-        delay = store.budget_delay(service, store.budget_cap(service), 15 if service == 'shazam' else 2)
-        if delay < 0 or delay > 15 or time.monotonic()+delay > deadline:
+        delay = store.budget_delay(service, store.budget_cap(service), gap)
+        if delay < 0 or delay > gap or time.monotonic()+delay > deadline:
             return False
         if delay == 0:
             return True
@@ -33,8 +34,8 @@ def main(jid):
     raw_sources=os.environ.get('SONGFINDER_SOURCES','bandcamp,archive,deezer,itunes')
     sources=tuple(s.strip() for s in raw_sources.split(',') if s.strip())
     opts=Options(cache_dir=str(store.ROOT/'cache'),sources=sources,mode=mode,
-                 shazam_calls=2 if mode=='fast' else 8,audd_calls=1 if mode=='fast' else 2,
-                 seconds=limit_s,index=False)
+                 shazam_calls=1 if mode=='fast' else 3,audd_calls=1 if mode=='fast' else 2,
+                 seconds=limit_s,index=False,shazam_speed_calls=2)
     try:
         identify_clip(store.ROOT/'audio'/f"{job['audio_id']}.m4a",title=job['hint'] or None,artist=job['artist'] or None,options=opts,on_event=event,on_result=result)
     except TimeoutError:

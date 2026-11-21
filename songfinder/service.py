@@ -18,6 +18,7 @@ class Options:
     seconds: int = 330
     mode: str = 'deep'
     index: bool = False
+    shazam_speed_calls: int | None = None
 
 def identify_clip(audio_path, *, title=None, artist=None, options=None, on_event=None, on_result=None, should_stop=None):
     options=options or Options();started=time.monotonic()
@@ -25,7 +26,8 @@ def identify_clip(audio_path, *, title=None, artist=None, options=None, on_event
     cache=FeatureCache(options.cache_dir);recognise.ANSWER_DIR=os.path.join(options.cache_dir,'answers')
     fast = options.mode == 'fast'
     a=SimpleNamespace(title=title,artist=artist,urls=[],shazam=True,audd=options.audd_calls>0,
-        shazam_calls=options.shazam_calls,audd_calls=options.audd_calls,workers=options.workers,
+        shazam_calls=options.shazam_calls,shazam_speed_calls=options.shazam_speed_calls,
+        audd_calls=options.audd_calls,workers=options.workers,
         rate_min=.7,rate_max=1.4,free_pitch=False,exhaustive=False,index=options.index,
         fast=fast,max_candidates=80)
     def stopped():return time.monotonic()-started>options.seconds or bool(should_stop and should_stop())

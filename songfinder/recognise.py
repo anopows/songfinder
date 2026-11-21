@@ -22,7 +22,7 @@ RATES = [1.0, 0.95, 0.90, 0.85, 1.05, 0.80, 1.10, 0.75]
 # Measured: Shazam accepts about four requests in quick succession, then refuses for up
 # to two minutes. Spacing requests out avoids most refusals; the waits cover the rest.
 THROTTLE_WAITS_S = (120.0, 180.0, 300.0)  # back-off after each refusal (HTTP 429)
-MIN_GAP_S = 15.0                          # between any two requests, across clips
+MIN_GAP_S = 25.0                          # between any two requests, across clips
 COOLDOWN_S = 600.0                        # after Shazam gives up on us, leave it alone this long
 ANSWER_DIR: str | None = None             # set by the CLI; recogniser answers are kept here
 REQUEST_GATE = None                     # web worker injects persistent shared limits
@@ -175,6 +175,8 @@ async def _run(clip: str, duration: float, rates: list[float], max_calls: int, p
     span = max(duration - SNIPPET_S * 1.4, 0.0)
     # At least two positions: one snippet can be spoilt by a teacher talking over it.
     fractions = (0.5, 0.1, 0.9) if span > 20 else (0.5, 0.0, 1.0) if span > 4 else (0.5,)
+    if max_calls == 1:
+        fractions = fractions[:1]           # a cached miss must not advance a one-snippet check
     starts = [span * p for p in fractions]
     plan = []
     for rate in rates:

@@ -63,7 +63,7 @@ def process(job):
     try:
         if job['cancel_requested']:raise Cancelled()
         audio=store.ROOT/'audio'/f"{job['audio_id']}.m4a"
-        if job['audio_created']<time.time()-14*86400:raise ValueError('Retained audio has expired')
+        if job['audio_created']<time.time()-store.AUDIO_RETENTION_DAYS*86400:raise ValueError('Retained audio has expired')
         if not audio.is_file():
             if job['audio_id']!=jid or not (store.ROOT/'uploads'/jid).is_file():raise ValueError('Audio is unavailable')
             store.event(jid,'Reading the sound from your file');decode(jid)
@@ -123,7 +123,7 @@ def recover():
         stale=c.execute("SELECT * FROM jobs WHERE status='working'").fetchall()
         for j in stale:
             audio=store.ROOT/'audio'/f"{j['audio_id']}.m4a"
-            available=(audio.is_file() or (store.ROOT/'uploads'/j['id']).is_file()) and j['audio_created']>=time.time()-14*86400
+            available=(audio.is_file() or (store.ROOT/'uploads'/j['id']).is_file()) and j['audio_created']>=time.time()-store.AUDIO_RETENTION_DAYS*86400
             if available and not j['cancel_requested'] and j['recoveries']<2:
                 c.execute("UPDATE jobs SET status='queued',started=NULL,finished=NULL,recoveries=recoveries+1,updated=? WHERE id=?",(time.time(),j['id']))
                 store.kpi_count(c,kpi.bump,'job.recovered')

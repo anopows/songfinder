@@ -85,7 +85,7 @@ def test_clip_cache_fast_hit_after_reencode_and_deep_verification(tmp_path, monk
 
     monkeypatch.setattr(FeatureCache, 'clip_match', lambda *a: pytest.fail('deep must bypass clip cache'))
     calls.clear()
-    deep_hit = replace(hit, clip_start=0)
+    deep_hit = replace(hit, clip_start=0, service='Shazam')
 
     def deep_shazam(*args, **kwargs):
         calls.append('deep Shazam')

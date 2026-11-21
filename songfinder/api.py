@@ -75,7 +75,7 @@ async def boundary(request, call_next):
         if int(value.split(':')[1])-time.time()<1800:
             identity=owner_identity(request) or hashlib.sha256(value.encode()).hexdigest()
             set_cookie(response,'visitor')
-            set_cookie(response,'owner',identity,14*86400)
+            set_cookie(response,'owner',identity,store.AUDIO_RETENTION_DAYS*86400)
     response.headers.update({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
         'Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','X-Robots-Tag':'index, follow' if request.url.path in ('/','/robots.txt','/sitemap.xml','/terms','/privacy','/legal') else 'noindex, nofollow',
         'Permissions-Policy':'camera=(), microphone=(self), geolocation=()',
@@ -233,7 +233,7 @@ async def make_session(request:Request):
         try:identity=session(request)  # preserve an upload started before this release
         except HTTPException:identity=secrets.token_hex(32)
     response=JSONResponse({'ok':True});set_cookie(response,'visitor')
-    set_cookie(response,'owner',identity,14*86400);return response
+    set_cookie(response,'owner',identity,store.AUDIO_RETENTION_DAYS*86400);return response
 
 @app.post('/api/clips')
 async def create(request:Request):
@@ -310,7 +310,7 @@ async def status(jid:str,request:Request):
     if not owns:
         try:owns=session(request)==j['owner']
         except HTTPException:pass
-    out['can_retry']=bool(owns and j['status']=='done' and j['audio_created']>=time.time()-14*86400 and (store.ROOT/'audio'/f"{j['audio_id']}.m4a").is_file())
+    out['can_retry']=bool(owns and j['status']=='done' and retained_audio(j))
     out['can_cancel']=bool(owns and j['status']!='done')
     out['artist_hint']=j['artist'] if owns else ''
     out['mode']=j.get('mode') or 'deep'
@@ -393,19 +393,31 @@ async def metrics(request:Request):
 @app.get('/api/admin/clips')
 async def admin_clips(request:Request):
     session(request,'admin')
-    with store.db() as c:rows=c.execute('SELECT id,created,audio_created,status,name,hint,result,feedback,error FROM jobs ORDER BY created DESC LIMIT 100').fetchall()
-    return {'clips':[dict(r) for r in rows]}
+    with store.db() as c:rows=c.execute('SELECT id,created,audio_id,audio_created,status,name,hint,result,feedback,error FROM jobs ORDER BY created DESC LIMIT 100').fetchall()
+    clips = []
+    for row in rows:
+        clip = dict(row)
+        clip['audio_available'] = retained_audio(clip) is not None
+        del clip['audio_id']
+        clips.append(clip)
+    return {'clips':clips}
 
 @app.get('/api/admin/clips/{jid}')
 async def admin_clip(jid:str,request:Request):
     session(request,'admin');j=job_or_404(jid)
     return {k:j[k] for k in ('id','created','steps','report','error')}
 
+def retained_audio(j):
+    path=store.ROOT/'audio'/f"{j['audio_id']}.m4a"
+    if j['audio_created']>=time.time()-store.AUDIO_RETENTION_DAYS*86400 and path.is_file():
+        return path
+    return None
+
 @app.get('/api/admin/clips/{jid}/audio')
 async def audio(jid:str,request:Request):
-    session(request,'admin');j=job_or_404(jid)
-    path=store.ROOT/'audio'/f"{j['audio_id']}.m4a"
-    if j['audio_created']<time.time()-14*86400 or not path.is_file():raise HTTPException(404,'Audio has expired or is unavailable.')
+    session(request,'admin')
+    path=retained_audio(job_or_404(jid))
+    if path is None:raise HTTPException(404,'Audio has expired or is unavailable.')
     return FileResponse(path,media_type='audio/mp4')
 
 @app.post('/api/admin/clips/{jid}/delete')

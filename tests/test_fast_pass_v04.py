@@ -34,7 +34,7 @@ def test_fast_pass_returns_shazam_hint_without_audd_or_speed_sweep(monkeypatch):
                               exhaustive=False, workers=2, shazam=True, shazam_calls=2,
                               audd=True, audd_calls=1, index=False, fast=True)
     ranked, _, notes, _ = cli.run_identify(options, 'clip.m4a', cache, ['bandcamp'], log=lambda s: None, remaining=lambda: 40)
-    assert calls == [('shazam', [1.0], 2)]
+    assert calls == [('shazam', [1.0], 1)]
     assert ranked == []
     assert notes['mode'] == 'fast'
     assert notes['hints'][0]['title'] == 'Stay With Me (Phonk)'
@@ -63,7 +63,7 @@ def test_fast_pass_falls_back_to_single_audd_call_on_shazam_miss(monkeypatch):
                               exhaustive=False, workers=2, shazam=True, shazam_calls=2,
                               audd=True, audd_calls=1, index=False, fast=True)
     _, _, notes, _ = cli.run_identify(options, 'clip.m4a', cache, ['bandcamp'], log=lambda s: None, remaining=lambda: 40)
-    assert calls == [('shazam', [1.0], 2), ('audd', [], 1)]
+    assert calls == [('shazam', [1.0], 1), ('audd', [], 1)]
     assert notes['hints'][0]['service'] == 'AudD'
     assert notes['route'] == 'AudD (quick)'
 

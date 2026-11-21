@@ -97,7 +97,7 @@ private test audio is distributed with this repository.
 - The worker shares persistent recognition budgets across jobs: Shazam 400 calls/day
   at a 15-second gap; AudD 5 calls/day at a 2-second gap. Set the corresponding
   `SONGFINDER_*_DAILY` values to lower them if needed. Individual searches are also bounded.
-- Uploaded video is removed after extraction. Extracted audio expires after 14 days.
+- Uploaded video is removed after extraction. Extracted audio expires after 90 days.
 - Results expire after 90 days. Unlisted result links expose file name, supplied title,
   result and feedback; private audio and diagnostic traces require admin authentication.
 - Disposable references are pruned toward 4 GiB by last use. Seeded and audio-confirmed references are protected and may keep the cache above that soft target.

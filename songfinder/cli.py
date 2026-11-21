@@ -55,6 +55,8 @@ def result_dict(r: Result) -> dict:
     d = {"source": c.source, "url": c.url, "title": c.title, "artist": c.artist, "album": c.album,
          "released": c.released, "duration_s": c.duration, "audio": c.audio_kind,
          "decision": r.decision, "error": r.error or None, "skipped": r.skipped, "tune": r.tune}
+    if c.extra.get("isrc"):
+        d["isrc"] = c.extra["isrc"]
     ev = r.evaluation
     if ev and ev.fit:
         d["windows_on_one_line"] = ev.fit.n_windows
@@ -314,7 +316,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
         try:
             before = notes['fingerprints']
             hits = []
-            with stage('Shazam '+label, 25 if fast else 45):
+            with stage('Shazam '+label, 35 if fast else 45):
                 stage_remaining = lambda: recognise_mod.time_remaining(remaining)
                 hits, calls = recognise(clip, q.duration, rates=rates, max_calls=budget, log=emit,
                     patience=0 if remaining else patience, on_issue=issue, remaining=stage_remaining,
@@ -368,8 +370,9 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
             check(index(title), f'local index entries titled "{title}"', route, cached=True)
             direct = []
             if h.preview_url:
-                direct.append(Candidate("shazam", h.url or h.preview_url, h.title, h.artist,
-                                        audio_kind="preview", audio_url=h.preview_url, wanted=title))
+                direct.append(Candidate(h.service.lower(), h.url or h.preview_url, h.title, h.artist,
+                                        audio_kind="preview", audio_url=h.preview_url, wanted=title,
+                                        extra={"isrc": h.isrc}))
             try:
                 dz = lookup_deezer_isrc(h.isrc, title, metadata_cache) if "deezer" in sources else None
             except Exception:
@@ -423,7 +426,7 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
                 return ranked, q, notes, True
         use_shazam = a.shazam
         if use_shazam and not found():
-            ask_shazam([1.0], min(2, a.shazam_calls), "clip as recorded", patience=0, verify_hits=False)
+            ask_shazam([1.0], min(1, a.shazam_calls), "clip as recorded", patience=0, verify_hits=False)
         if a.audd and not found() and not notes["hints"]:
             ask_audd(rates=[], max_calls=min(1, a.audd_calls), verify_hits=False)
         if not notes["route"] and any(r.decision in ("exact", "probable") for r in ranked):
@@ -446,7 +449,11 @@ def run_identify(a, clip: str, cache: FeatureCache, sources: list[str], *, log=N
         ask_audd()
     # 4. Still nothing: Shazam again with the clip corrected for other speeds.
     if use_shazam and not found():
-        ask_shazam(RATES[1:], a.shazam_calls - notes["fingerprints"], "speed-corrected")
+        remaining_calls = a.shazam_calls - notes["fingerprints"]
+        speed_cap = getattr(a, "shazam_speed_calls", None)
+        if speed_cap is not None:
+            remaining_calls = min(speed_cap, remaining_calls)
+        ask_shazam(RATES[1:], remaining_calls, "speed-corrected")
     # Broad offline fallback comes last: it must never starve recognition.
     # 3. Everything matched before: the local index. No network, any speed.
     if not found() and a.index:

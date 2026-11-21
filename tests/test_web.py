@@ -50,7 +50,7 @@ def test_public_result_does_not_expose_audio_or_secrets(client):
     verify(client);jid=create(client)
     store.update(jid,report=json.dumps({'private':'secret'}),error='private trace')
     body=client.get('/api/clips/'+jid).json()
-    assert not {'owner','report','error'} & body.keys()
+    assert not {'owner','report','error','meta'} & body.keys()
     assert client.get(f'/api/admin/clips/{jid}/audio').status_code==401
     assert client.get('/audio/'+jid+'.m4a').status_code==404
 
@@ -70,15 +70,17 @@ def test_rate_limit_cannot_be_reset_with_new_cookie(client):
     verify(client)
     assert client.post('/api/clips',json={'size':10}).status_code==429
 
-def test_retention_removes_audio_but_keeps_result_until_day_90(client):
+def test_audio_and_result_retention_is_90_days(client, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(store.shutil,'disk_usage',lambda path:SimpleNamespace(free=12*1024**3))
     verify(client);jid=create(client)
     audio=store.ROOT/'audio'/f'{jid}.m4a';audio.write_bytes(b'private')
     store.update(jid,status='done')
     created=store.get(jid)['created']
-    store.purge(created+15*86400)
-    assert not audio.exists() and store.get(jid)
+    store.purge(created+89*86400)
+    assert audio.exists() and store.get(jid)
     store.purge(created+91*86400)
-    assert store.get(jid) is None
+    assert not audio.exists() and store.get(jid) is None
 
 def test_admin_auth_and_expired_audio(client):
     verify(client);jid=create(client)
@@ -87,8 +89,12 @@ def test_admin_auth_and_expired_audio(client):
     assert client.get('/api/admin/clips').status_code==200
     audio=store.ROOT/'audio'/f'{jid}.m4a';audio.write_bytes(b'private')
     assert client.get(f'/api/admin/clips/{jid}/audio').content==b'private'
-    with store.db() as c:c.execute('UPDATE jobs SET audio_created=? WHERE id=?',(time.time()-15*86400,jid))
+    with store.db() as c:c.execute('UPDATE jobs SET audio_created=? WHERE id=?',(time.time()-89*86400,jid))
+    assert client.get(f'/api/admin/clips/{jid}/audio').status_code==200
+    assert client.get('/api/admin/clips').json()['clips'][0]['audio_available']
+    with store.db() as c:c.execute('UPDATE jobs SET audio_created=? WHERE id=?',(time.time()-91*86400,jid))
     assert client.get(f'/api/admin/clips/{jid}/audio').status_code==404
+    assert not client.get('/api/admin/clips').json()['clips'][0]['audio_available']
 
 def test_turnstile_requires_live_verification(client,monkeypatch):
     monkeypatch.setattr(api,'DEV',False)

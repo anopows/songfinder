@@ -26,7 +26,7 @@ def test_renewal_preserves_owner_but_a_shared_link_does_not(client):
 
 def test_retry_cannot_extend_audio_retention(client):
     jid=retained(client)
-    with store.db() as c:c.execute('UPDATE jobs SET audio_created=? WHERE id=?',(time.time()-13*86400,jid))
+    with store.db() as c:c.execute('UPDATE jobs SET audio_created=? WHERE id=?',(time.time()-89*86400,jid))
     r=client.post(f'/api/clips/{jid}/retry',json={});assert r.status_code==200
     new=store.get(r.json()['id']);store.update(new['id'],status='done')
     assert new['audio_created']==store.get(jid)['audio_created']

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import contextlib, hashlib, hmac, json, os, secrets, shutil, sqlite3, time
 from pathlib import Path
-from . import kpi
+from . import kpi, telemetry
 
 ROOT = Path(os.environ.get('SONGFINDER_DATA', 'web-data-public')).resolve()
 MAX_BYTES = 500 * 1024 * 1024
@@ -13,6 +13,8 @@ BUDGET_DEFAULTS = {'shazam': 400, 'audd': 5}
 def budget_cap(service):
     return int(os.environ.get('SONGFINDER_'+service.upper()+'_DAILY', BUDGET_DEFAULTS[service]))
 DISK_FLOOR = 6 * 1024**3
+AUDIO_RETENTION_DAYS = 90
+AUDIO_PRUNE_FLOOR = 12 * 1024**3
 MAX_UPLOADS_PER_IP = 3
 MAX_UPLOADS = 20
 CACHE_BYTES = 4 * 1024**3
@@ -56,9 +58,11 @@ def init():
         for name,kind in [('artist',"TEXT NOT NULL DEFAULT ''"),('audio_id',"TEXT NOT NULL DEFAULT ''"),
                           ('audio_created','REAL NOT NULL DEFAULT 0'),('cancel_requested','INTEGER NOT NULL DEFAULT 0'),
                           ('started','REAL'),('finished','REAL'),('recoveries','INTEGER NOT NULL DEFAULT 0'),('upload_ip',"TEXT NOT NULL DEFAULT ''"),
-                          ('mode',"TEXT NOT NULL DEFAULT 'deep'"),('audio_hash',"TEXT NOT NULL DEFAULT ''")]:
+                          ('mode',"TEXT NOT NULL DEFAULT 'deep'"),('audio_hash',"TEXT NOT NULL DEFAULT ''"),
+                          ('meta',"TEXT NOT NULL DEFAULT '{}'")]:
             if name not in columns:c.execute(f'ALTER TABLE jobs ADD COLUMN {name} {kind}')
         c.execute('CREATE INDEX IF NOT EXISTS jobs_audio_hash ON jobs(audio_hash,created)')
+        c.execute('CREATE INDEX IF NOT EXISTS jobs_audio_id ON jobs(audio_id,created)')
         c.execute("UPDATE jobs SET audio_id=id,audio_created=created WHERE audio_id=''")
         c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('ip_salt', secrets.token_hex(32)))
 
@@ -91,19 +95,45 @@ def best_seen(kind, ip):
         finally: con.close()
     except Exception: pass
 
+def _job_metadata(c, row, result, report):
+    job = dict(row)
+    trigger = telemetry.json_object(job['meta']).get('deep_trigger')
+    if trigger is None:
+        parent = None
+        if job['mode'] == 'deep' and not (job['hint'] or job['artist']) and job['audio_id'] != job['id']:
+            parent = c.execute(
+                "SELECT * FROM jobs WHERE audio_id=? AND created<? AND status='done' ORDER BY created DESC LIMIT 1",
+                (job['audio_id'], job['created']),
+            ).fetchone()
+        trigger = telemetry.deep_trigger(job['mode'], job['hint'] or job['artist'], parent)
+    path = ROOT/'audio'/f"{job['audio_id']}.m4a"
+    return telemetry.collect(job, result, report, path, trigger=trigger, hash_route=AUDIO_HASH_ROUTE)
+
+
 def finish(c, jid, *, result=None, outcome=None, now=None, timed=True):
     now=time.time() if now is None else now
     row=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
     if not row or row['status']=='done': return False
     stored=result if result is not None else row['result']
     if not isinstance(stored,str): stored=json.dumps(stored)
-    changed=c.execute("UPDATE jobs SET status='done',finished=?,updated=?,result=? WHERE id=? AND status!='done'",(now,now,stored,jid)).rowcount
-    if not changed: return False
-    try: verdict=json.loads(stored).get('verdict','other')
-    except (ValueError, AttributeError): verdict='other'
-    verdict=outcome or verdict
+    result = telemetry.json_object(stored)
+    report = telemetry.json_object(row['report'])
+    verdict=outcome or result.get('verdict','other')
     if not isinstance(verdict,str) or verdict.lower() not in {'exact','probable','related','unavailable','unconfirmed','tune','none','timeout','error','cancelled','upload_expired'}: verdict='other'
     else: verdict=verdict.lower()
+    metadata = {}
+    serialized = '{}'
+    if verdict not in ('cancelled', 'upload_expired') and not row['cancel_requested']:
+        try:
+            metadata = _job_metadata(c, row, result, report)
+            serialized = json.dumps(metadata, allow_nan=False)
+        except Exception:
+            metadata = {}
+    changed=c.execute("UPDATE jobs SET status='done',finished=?,updated=?,result=?,"
+                      "meta=CASE WHEN cancel_requested=0 THEN ? ELSE '{}' END WHERE id=? AND status!='done'",
+                      (now,now,stored,serialized,jid)).rowcount
+    if not changed: return False
+
     def record(con):
         kpi.bump(con,'job.done.'+verdict,now=now)
         mode_metric = {'fast': 'job.mode.fast', 'deep': 'job.mode.deep'}.get(row['mode'])
@@ -112,8 +142,6 @@ def finish(c, jid, *, result=None, outcome=None, now=None, timed=True):
         if timed and row['started'] is not None:
             kpi.observe(con,'queue_s',max(0,row['started']-row['created']),now=now)
             kpi.observe(con,'process_s',max(0,now-row['started']),now=now)
-        try: report=json.loads(row['report'])
-        except (ValueError, TypeError): report={}
         route = report.get('route')
         if verdict in ('exact', 'probable', 'unconfirmed') and route == AUDIO_HASH_ROUTE:
             kpi.bump(con,'cache.hit.hash',now=now)
@@ -122,6 +150,11 @@ def finish(c, jid, *, result=None, outcome=None, now=None, timed=True):
         if any(isinstance(issue,dict) and issue.get('kind') for issue in report.get('provider_issues',[])):
             kpi.bump(con,'job.source_issue',now=now)
     kpi_count(c,record)
+    if metadata and not c.execute('SELECT cancel_requested FROM jobs WHERE id=?',(jid,)).fetchone()[0]:
+        def record_metadata(con):
+            for metric in telemetry.metrics(metadata):
+                kpi.bump(con,metric,now=now)
+        kpi_count(c,record_metadata)
     return True
 
 def set_feedback(jid, answer):
@@ -244,16 +277,17 @@ def reserve_job(owner, iphash, size, name, hint, artist="", retry_from=None, mod
             original=c.execute('SELECT * FROM jobs WHERE id=?',(retry_from,)).fetchone()
             if not original or original['owner']!=owner or original['status']!='done':
                 raise ValueError('This retry is unavailable.')
-            if original['audio_created']<now-14*86400 or not (ROOT/'audio'/f"{original['audio_id']}.m4a").is_file():
+            if original['audio_created']<now-AUDIO_RETENTION_DAYS*86400 or not (ROOT/'audio'/f"{original['audio_id']}.m4a").is_file():
                 raise ValueError('The retained audio has expired. Please upload again.')
         resolved_mode = mode if mode in ('fast', 'deep') else ('deep' if (retry_from or hint or artist) else 'fast')
         jid=secrets.token_urlsafe(16)
         c.execute('INSERT INTO jobs(id,created,updated,status,owner,size,name,hint) VALUES (?,?,?,?,?,?,?,?)',
                   (jid,now,now,'uploading',owner,size,name[:120],hint[:120]))
-        c.execute('UPDATE jobs SET artist=?,audio_id=?,audio_created=?,status=?,upload_ip=?,mode=?,audio_hash=? WHERE id=?',
+        context = json.dumps({'deep_trigger': telemetry.deep_trigger(resolved_mode, hint or artist, original)}) if original else '{}'
+        c.execute('UPDATE jobs SET artist=?,audio_id=?,audio_created=?,status=?,upload_ip=?,mode=?,audio_hash=?,meta=? WHERE id=?',
                   (artist[:120],original['audio_id'] if original else jid,
                    original['audio_created'] if original else now,'queued' if original else 'uploading',iphash,
-                   resolved_mode, original['audio_hash'] if original else '', jid))
+                   resolved_mode, original['audio_hash'] if original else '', context, jid))
         kpi_count(c,kpi.bump,'retry.reserved' if retry_from else 'clip.reserved')
         if not retry_from: kpi_count(c,kpi.bump,'clip.bytes',size)
         c.executemany('INSERT INTO limits VALUES (?,?)',[(limit_key,now),('global',now)])
@@ -267,8 +301,8 @@ def budget_delay(service, cap, gap):
         c.execute('INSERT OR IGNORE INTO service_budget(service,day) VALUES (?,?)',(service,day))
         r=dict(c.execute('SELECT * FROM service_budget WHERE service=?',(service,)).fetchone())
         used=r['used'] if r['day']==day else 0
-        if used>=cap:return -1
-        wait=max(r['next_at'],r['blocked_until'])-now
+        if used>=cap or r['blocked_until']>now:return -1
+        wait=r['next_at']-now
         if wait>0:return wait
         c.execute('UPDATE service_budget SET day=?,used=?,next_at=? WHERE service=?',(day,used+1,now+gap,service))
         if service in ('shazam','audd'): kpi_count(c,kpi.bump,'budget.'+service)
@@ -277,22 +311,37 @@ def budget_delay(service, cap, gap):
 def block(service, seconds):
     with db() as c:c.execute('UPDATE service_budget SET blocked_until=max(blocked_until,?) WHERE service=?',(time.time()+seconds,service))
 
+def _prune_audio(c, now):
+    audio_root = ROOT/'audio'
+    cutoff = now - AUDIO_RETENTION_DAYS*86400
+    # A retry shares its original audio. The transaction also prevents admission
+    # of a new retry between checking the active jobs and unlinking the file.
+    retained = c.execute("""
+        SELECT audio_id, MIN(audio_created) AS uploaded FROM jobs
+        GROUP BY audio_id HAVING MAX(status IN ('uploading', 'queued', 'working')) = 0
+        ORDER BY uploaded, audio_id
+    """)
+    for audio_id, uploaded in retained:
+        path = audio_root/f'{audio_id}.m4a'
+        if uploaded >= cutoff:
+            if shutil.disk_usage(ROOT).free >= AUDIO_PRUNE_FLOOR:
+                break
+            if not path.is_file():
+                continue
+        path.unlink(missing_ok=True)
+        c.execute("UPDATE jobs SET owner='',upload_ip='' WHERE audio_id=?", (audio_id,))
+
+
 def purge(now=None):
     now=now or time.time()
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         kpi_count(c,kpi.prune,now=now)
         expire_uploads(c,now)
-        rows=c.execute('SELECT id,created,status,updated,audio_id,audio_created FROM jobs').fetchall()
-        for r in rows:
-            jid=r['id']
-            if r['audio_created']<now-14*86400:
-                (ROOT/'audio'/f"{r['audio_id']}.m4a").unlink(missing_ok=True)
-            if r['created']<now-90*86400 and r['status']=='done':
-                c.execute('DELETE FROM jobs WHERE id=?',(jid,))
+        _prune_audio(c, now)
+        rows=c.execute('SELECT id FROM jobs').fetchall()
+        c.execute("DELETE FROM jobs WHERE created<? AND status='done'",(now-90*86400,))
         c.execute('DELETE FROM limits WHERE ts<?',(now-86400,))
-        # Keep ownership only while the retained audio can be retried.
-        c.execute("UPDATE jobs SET owner='',upload_ip='' WHERE status='done' AND audio_created<?",(now-14*86400,))
     known={r['id'] for r in rows}
     for path in (ROOT/'uploads').iterdir():
         if path.name not in known and path.stat().st_mtime<now-3600:

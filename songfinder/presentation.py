@@ -88,17 +88,21 @@ def _hint_summary(hint, fast):
     }
 
 
+def best_audio_result(report: dict) -> dict | None:
+    order = {"exact": 2, "probable": 1}
+    candidates = (r for r in report.get("results", []) if not r.get("error") and r.get("decision") in order)
+    return max(candidates, key=lambda r: (order[r["decision"]],
+               r["decision"] == "exact" and r.get("audio") == "full", r.get("similarity", 0)), default=None)
+
+
 def _summarise(report: dict) -> dict:
     """Pick the best result from a songfinder JSON report and phrase it for the page."""
     hints = [h for h in (report.get('shazam_hints') or []) if isinstance(h, dict) and h.get('title')]
     fast = report.get('mode') == 'fast'
     if hints and fast and report.get('route') == CLIP_ROUTE:
         return _hint_summary(hints[0], fast)
-    order = {"exact": 2, "probable": 1}
-    rs = [r for r in report.get("results", []) if not r.get("error") and r.get("decision") in order]
-    rs.sort(key=lambda r: (order[r["decision"]], r["decision"] == "exact" and r.get("audio") == "full",
-                           r.get("similarity", 0)), reverse=True)
-    if not rs:
+    top = best_audio_result(report)
+    if top is None:
         tunes = [r for r in report.get('results', []) if r.get('tune') and not r.get('error')]
         tunes.sort(key=lambda r: r['tune']['phrase_order_gain'], reverse=True)
         if tunes:
@@ -110,12 +114,15 @@ def _summarise(report: dict) -> dict:
             return _hint_summary(hints[0], fast)
         if any(related_evidence(r, report) for r in report.get('results', [])):
             return {'verdict':'related','message':'We found a similar arrangement, but could not confirm the same recording. Add the performer or title to try again.'}
-        if report.get('search_limits'):
+        limits = report.get('search_limits') or []
+        issues = report.get('provider_issues') or []
+        if fast and not issues and set(limits) <= {'fingerprint retrieval', 'fingerprint shortlist'}:
+            return {'verdict': 'none'}
+        if limits:
             return {'verdict':'unavailable','message':'We checked several recordings but reached the comparison limit without a match. Add a title or performer to focus the next search.'}
-        if any(isinstance(issue,dict) and issue.get('kind') for issue in report.get('provider_issues',[])):
+        if any(isinstance(issue,dict) and issue.get('kind') for issue in issues):
             return {'verdict':'unavailable','message':'Some music services were unavailable or at their request limit. We could not confirm a recording. Please retry later.'}
         return {"verdict": "none"}
-    top = rs[0]
     title, artist = top.get("title") or "Untitled", top.get("artist") or ""
     # Identity belongs to the audio-confirmed candidate. A recognizer can name
     # another performance of the same composition, so title agreement cannot

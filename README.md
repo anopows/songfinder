@@ -28,7 +28,7 @@ live version, or reissue can sound similar but be a different recorded performan
   recognizer's title suggestion is checked against audio before being accepted.
 - **Saved results:** keep an unlisted result link, return later, and leave feedback.
 - **Retry without uploading again:** the original browser can edit the title or performer
-  and reuse retained audio for up to 14 days. Cancel a queued or running search.
+  and reuse retained audio for up to 90 days. Cancel a queued or running search.
 
 ## Use the website
 
