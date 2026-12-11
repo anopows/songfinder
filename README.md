@@ -1,42 +1,30 @@
-# song·finder
+# Songfinder
 
-**Find the exact recording behind a video or audio clip, even when it has been slowed down or sped up.**
+**Find a recording from a video or audio file.** Check how fast it was playing, or use a title or artist to look for independent releases on Bandcamp.
 
-[Try song·finder → songfinder.andi.sh](https://songfinder.andi.sh)
+[Try Songfinder](https://songfinder.andi.sh/?utm_source=github) · [Open the example](https://songfinder.andi.sh/example?utm_source=github) · [How it works](https://songfinder.andi.sh/how-it-works?utm_source=github)
 
 [![Tests](https://github.com/anopows/songfinder/actions/workflows/tests.yml/badge.svg)](https://github.com/anopows/songfinder/actions/workflows/tests.yml)
-[![Live website](https://img.shields.io/badge/site-songfinder.andi.sh-E8B44C)](https://songfinder.andi.sh)
 
-<p align="center"><img src="docs/images/v0.2.0/match-phone.jpg" alt="Songfinder identifies Everybody Loves My Baby by Nirav Sanghani and the Pacific Six, with a Bandcamp link, 92.6 percent speed and a start position of 0:02." width="340"></p>
+## Which recording did we dance to?
 
-The screenshot uses a public sample. No visitor recordings are included in this repository.
+“Everybody Loves My Baby” has been recorded by many bands. In the [public demonstration](https://songfinder.andi.sh/example?utm_source=github), the clip matches **Nirav Sanghani and the Pacific Six**. Open the [Bandcamp recording](https://pacificsixjazz.bandcamp.com/track/everybody-loves-my-baby), start two seconds in and play it at about **0.93×** to match the clip. The music was slowed by 7.4% with the pitch unchanged.
 
-Upload a video or audio recording. Songfinder compares musical passages with candidate
-recordings and returns listening links, the speed used in your clip, and where it starts
-in the recording. No account is needed.
-
-It is useful when knowing the song title is not enough: another performance, cover,
-live version, or reissue can sound similar but be a different recorded performance.
-
-- **Video or audio:** uploads up to 500 MB; analyses the first ten minutes.
-- **Speed-aware matching:** searches both pitch-preserving tempo changes and changes
-  where pitch moves with playback speed.
-- **Spotify first when confirmed:** other listening sources include Apple Music,
-  Bandcamp, YouTube, Deezer, SoundCloud and Internet Archive. The available links
-  depend on the recording and evidence.
-- **Evidence-aware results:** exact and likely matches are distinguished. A
-  recognizer's title suggestion is checked against audio before being accepted.
-- **Saved results:** keep an unlisted result link, return later, and leave feedback.
-- **Retry without uploading again:** the original browser can edit the title or performer
-  and reuse retained audio for up to 14 days. Cancel a queued or running search.
+<p align="center">
+  <a href="https://songfinder.andi.sh/?utm_source=github"><img src="docs/images/v0.7.0/upload.png" width="320" alt="Choose a video or audio file in Songfinder"></a>
+  <a href="https://songfinder.andi.sh/example?utm_source=github"><img src="docs/images/v0.7.0/example.png" width="320" alt="The public example shows a Bandcamp match at 92.6 percent playback speed"></a>
+</p>
 
 ## Use the website
 
-1. Open **[songfinder.andi.sh](https://songfinder.andi.sh)**.
-2. Choose your file, add a title or performer if you know it, then press **Find the song**. About 20 seconds of music is enough.
-3. Keep the result link while the search runs. A search can take up to six minutes;
-   time spent waiting in the queue is additional.
-4. Listen to the proposed recording and use **Yes / No** to give feedback. Use **Search again** to try a different clue without uploading again.
+1. Choose a [video](https://songfinder.andi.sh/find-song-from-video?utm_source=github), [screen recording](https://songfinder.andi.sh/screen-recording?utm_source=github) or audio file. Aim for 20 seconds of clear music. The site checks the first 10 minutes of files up to 500 MB.
+2. Leave the clues blank for a quick lookup. If [Shazam missed the song](https://songfinder.andi.sh/shazam-alternative?utm_source=github), add a title or artist for a deep search. Songfinder can look for candidates on [Bandcamp](https://songfinder.andi.sh/bandcamp?utm_source=github) and the Internet Archive and compare playable audio with your clip.
+3. Listen to the suggestion. A quick match is a lead. A deep search can distinguish performances and check for [speed changes](https://songfinder.andi.sh/sped-up-slowed-songs?utm_source=github), including edits that preserve pitch.
+4. Give feedback, retry with a clue or share the result. You can save a result card without sharing your media.
+
+The hosted beta needs no account. It deletes the video after extracting audio and keeps the audio privately for up to **90 days** from the original upload. A recognition provider may receive a short excerpt. Result links last 90 days. Anyone with the link can see the result, never your audio. See the [privacy policy](https://songfinder.andi.sh/privacy).
+
+These instructions and screenshots describe the hosted 0.7.0 release. The independent public code snapshot below can differ from the hosted service.
 
 If no recording is confirmed, **Possible song** can suggest a tune from a different
 performance. It compares ordered musical phrases with shuffled controls, using
