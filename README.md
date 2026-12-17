@@ -1,8 +1,8 @@
 # Songfinder
 
-**Find the exact recording behind a video or audio clip, even when it has been slowed down or sped up.**
+**Find the song in your video.**
 
-Upload a clip for free. A quick search suggests a song. A deep search compares different performances and can show where your clip starts in the recording and how fast it was playing.
+Upload a video or audio clip for free. Songfinder can identify the exact recording, even when it has been slowed down or sped up. A quick search suggests a song. A deep search compares performances and can show where your clip starts in the recording and how fast it was playing.
 
 [Try Songfinder](https://songfinder.andi.sh/?utm_source=github) · [Open the example](https://songfinder.andi.sh/example?utm_source=github) · [How it works](https://songfinder.andi.sh/how-it-works?utm_source=github)
 
