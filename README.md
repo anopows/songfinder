@@ -1,27 +1,31 @@
-# Songfinder
+<h1 align="center">Songfinder</h1>
 
-**Find the song in your video.**
+<p align="center">
+  <strong>Find the song in your video.</strong><br>
+  Identify the exact recording, even if it’s been sped up or slowed down.
+</p>
 
-Upload a video, screen recording or audio clip for free. Songfinder can identify the exact recording, even if someone sped it up or slowed it down. No account needed.
+<p align="center">
+  <a href="https://songfinder.andi.sh/?utm_source=github"><strong>Try Songfinder →</strong></a> ·
+  <a href="https://songfinder.andi.sh/how-it-works?utm_source=github">How it works</a>
+</p>
 
-[Try Songfinder](https://songfinder.andi.sh/?utm_source=github) · [How it works](https://songfinder.andi.sh/how-it-works?utm_source=github)
+<p align="center">
+  <a href="https://songfinder.andi.sh/?utm_source=github"><img src="docs/images/v0.8.2/upload.png" width="320" alt="Choose a video or audio clip in Songfinder"></a>
+  <img src="docs/images/v0.8.2/illustration.png" width="320" alt="Illustrative result for a fictional recording, starting at 1:24 and playing at 110% speed">
+  <br>
+  <em>Sample result with a fictional track.</em>
+</p>
 
 ## Right song, wrong version?
 
-You recognize the chorus in a screen recording, but the album track sounds slower. Did someone speed it up for the video, or are you hearing a different performance?
+Did someone speed up the chorus, or is it a different performance? Add a title or artist to run a **deep search**. Songfinder compares your clip with available recordings, including tracks from [Bandcamp](https://songfinder.andi.sh/bandcamp?utm_source=github) and the Internet Archive.
 
-Give Songfinder a title or artist. A **deep search** compares the audio in your clip with available recordings, including tracks from [Bandcamp](https://songfinder.andi.sh/bandcamp?utm_source=github) and the Internet Archive.
-
-Suppose the studio recording matches. Here’s how to play along with the video.
-
-| Example result | What to do |
-| --- | --- |
-| Start in original · **1:24** | Skip to 1 minute 24 seconds in the studio recording. |
-| Clip speed · **110.0%** | Set playback to **1.10×** to match the faster chorus. |
+In the example above, the clip plays 10% faster. Skip to **1:24** in the original and set the playback speed to **1.10×** to follow along.
 
 ## Find a song
 
-[Choose a file](https://songfinder.andi.sh/?utm_source=github). Aim for 20 seconds of clear music. The website checks the first 10 minutes of files up to 500 MB.
+Songfinder is free and requires no account. [Choose a video, screen recording or audio file](https://songfinder.andi.sh/?utm_source=github). Aim for 20 seconds of clear music. The website checks the first 10 minutes of files up to 500 MB.
 
 - **No clues?** Leave the title and artist blank and choose **Find the song** for a quick suggestion.
 - **Know the title or artist?** Enter either one and choose **Run deep search**. If a quick suggestion sounds close, try its title here.
@@ -29,10 +33,6 @@ Suppose the studio recording matches. Here’s how to play along with the video.
 Listen for a detail like a drum fill or the singer’s first line. You can retry with another clue, give feedback or save a result card.
 
 [Music in a video](https://songfinder.andi.sh/find-song-from-video?utm_source=github) · [Screen recordings](https://songfinder.andi.sh/screen-recording?utm_source=github) · [When Shazam misses](https://songfinder.andi.sh/shazam-alternative?utm_source=github) · [Sped-up or slowed songs](https://songfinder.andi.sh/sped-up-slowed-songs?utm_source=github)
-
-<p align="center">
-  <a href="https://songfinder.andi.sh/?utm_source=github"><img src="docs/images/v0.7.0/upload.png" width="300" alt="Choose a file on the Songfinder upload screen in an earlier beta"></a>
-</p>
 
 ## Reading a result
 
